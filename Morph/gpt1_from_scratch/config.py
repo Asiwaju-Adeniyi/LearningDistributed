@@ -39,6 +39,7 @@ COMMON_GPT1 = {
     "tokenizerSampleSize": 200000,
     "maxTrainStories": None,
     "maxValStories": None,
+    "useActivationCheckpointing": False,
 }
 
 PRESETS = {

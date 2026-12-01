@@ -3,6 +3,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 def gelu(x):
@@ -117,12 +118,14 @@ class GPT1(nn.Module):
         numHeads: int = 12,
         dFf: int = 3072,
         dropout: float = 0.1,
+        useActivationCheckpointing: bool = False,
     ) -> None:
         super().__init__()
 
         self.vocabSize = vocabSize
         self.contextLen = contextLen
         self.dModel = dModel
+        self.useActivationCheckpointing = useActivationCheckpointing
 
         self.tokenEmbedding = nn.Embedding(vocabSize, dModel)
         self.positionEmbedding = nn.Embedding(contextLen, dModel)
@@ -159,7 +162,10 @@ class GPT1(nn.Module):
         x = self.embeddingDropout(x)
 
         for block in self.blocks:
-            x = block(x)
+            if self.useActivationCheckpointing and self.training:
+                x = checkpoint(block, x, use_reentrant=False)
+            else:
+                x = block(x)
 
         x = self.finalNorm(x)
 
@@ -223,6 +229,9 @@ def buildGpt1(config, vocabSize=None):
         numHeads=config["numHeads"],
         dFf=config["dFf"],
         dropout=config["dropout"],
+        useActivationCheckpointing=config.get(
+            "useActivationCheckpointing", False
+        ),
     )
 
 
