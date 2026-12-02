@@ -2,7 +2,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, DistributedSampler
 
 from config import checkPreparedData
 
@@ -56,7 +56,7 @@ class CausalLmDataset(Dataset):
         return inputs, labels
 
 
-def getDataLoaders(config):
+def getDataLoaders(config, rank: int = 0, worldSize: int = 1):
     checkPreparedData(config)
 
     trainDataset = CausalLmDataset(config["trainBin"], config["contextLen"])
@@ -65,10 +65,21 @@ def getDataLoaders(config):
     numWorkers = config.get("numWorkers", 0)
     pinMemory = torch.cuda.is_available()
 
+    trainSampler = None
+    if worldSize > 1:
+        trainSampler = DistributedSampler(
+            trainDataset,
+            num_replicas=worldSize,
+            rank=rank,
+            shuffle=True,
+            drop_last=True,
+        )
+
     trainDataloader = DataLoader(
         trainDataset,
         batch_size=config["microBatchSize"],
-        shuffle=True,
+        sampler=trainSampler,
+        shuffle=trainSampler is None,
         drop_last=True,
         num_workers=numWorkers,
         pin_memory=pinMemory,
@@ -84,4 +95,4 @@ def getDataLoaders(config):
         persistent_workers=numWorkers > 0,
     )
 
-    return trainDataloader, valDataloader
+    return trainDataloader, valDataloader, trainSampler

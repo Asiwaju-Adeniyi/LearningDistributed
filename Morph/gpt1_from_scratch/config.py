@@ -124,6 +124,11 @@ def validateConfig(config):
         raise ValueError("maxSteps must be positive")
     if config["keepCheckpoints"] <= 0:
         raise ValueError("keepCheckpoints must be positive")
+    if (
+        config.get("maxValBatches") is not None
+        and config["maxValBatches"] <= 0
+    ):
+        raise ValueError("maxValBatches must be positive")
     if config["tokenizerSampleSize"] is not None and config["tokenizerSampleSize"] <= 0:
         raise ValueError("tokenizerSampleSize must be positive")
     if config["tokenizerMinFrequency"] <= 0:

@@ -1,10 +1,14 @@
 import argparse
+from contextlib import nullcontext
+import json
 import math
 import random
+import time
 from pathlib import Path
 
 import numpy as np
 import torch
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.nn.utils import clip_grad_norm_
 from torch.optim import Adam
 from tqdm import tqdm
@@ -19,18 +23,21 @@ from config import (
     validateConfig,
 )
 from dataset import getDataLoaders
+from distributed import (
+    barrier,
+    cleanupDistributed,
+    isMainProcess,
+    meanAcrossRanks,
+    setupDistributed,
+    unwrapModel,
+)
 from model import buildGpt1, countParameters, estimateParameterCount
 from tokenizer import getTokenId, loadTokenizer
 
 
-def getDevice(preferred=None):
-    if preferred is not None:
-        return torch.device(preferred)
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
+def log(message):
+    if isMainProcess():
+        print(message)
 
 
 def setSeed(seed: int):
@@ -67,14 +74,14 @@ def saveCheckpoint(model, optimizer, config, epoch: int, globalStep: int):
         {
             "epoch": epoch,
             "globalStep": globalStep,
-            "modelStateDict": model.state_dict(),
+            "modelStateDict": unwrapModel(model).state_dict(),
             "optimizerStateDict": optimizer.state_dict(),
             "config": config,
         },
         temporaryFilename,
     )
     temporaryFilename.replace(modelFilename)
-    print(f"Saved checkpoint {modelFilename}")
+    log(f"Saved checkpoint {modelFilename}")
 
 
 def pruneCheckpoints(config):
@@ -83,7 +90,7 @@ def pruneCheckpoints(config):
 
     for oldCheckpoint in checkpoints[:-keepCount]:
         oldCheckpoint.unlink()
-        print(f"Removed old checkpoint {oldCheckpoint}")
+        log(f"Removed old checkpoint {oldCheckpoint}")
 
 
 def loadCheckpoint(model, optimizer, config, device):
@@ -92,15 +99,15 @@ def loadCheckpoint(model, optimizer, config, device):
         return 0, 0
 
     modelFilename = resolveCheckpointPath(config, preload)
-    print(f"Loading checkpoint {modelFilename}")
+    log(f"Loading checkpoint {modelFilename}")
     checkpoint = torch.load(modelFilename, map_location=device, weights_only=True)
 
-    model.load_state_dict(checkpoint["modelStateDict"])
+    unwrapModel(model).load_state_dict(checkpoint["modelStateDict"])
     optimizer.load_state_dict(checkpoint["optimizerStateDict"])
 
     startEpoch = int(checkpoint["epoch"]) + 1
     globalStep = int(checkpoint["globalStep"])
-    print(f"Resuming after epoch {checkpoint['epoch']} at step {globalStep:,}")
+    log(f"Resuming after epoch {checkpoint['epoch']} at step {globalStep:,}")
     return startEpoch, globalStep
 
 
@@ -144,7 +151,7 @@ def generateSample(model, tokenizer, device, prompt: str, config):
         promptTokens = [getTokenId(tokenizer, "[BOS]")]
 
     idx = torch.tensor([promptTokens], dtype=torch.long, device=device)
-    output = model.generate(
+    output = unwrapModel(model).generate(
         idx,
         maxNewTokens=config["sampleTokens"],
         temperature=config["sampleTemperature"],
@@ -157,15 +164,29 @@ def generateSample(model, tokenizer, device, prompt: str, config):
 
 
 def trainModel(config):
+    device, rank, worldSize = setupDistributed(config.get("device"))
+    distributed = worldSize > 1
+    mainProcess = rank == 0
+
     setSeed(config["seed"])
-    device = getDevice(config.get("device"))
-    print(f"Using device: {device}")
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.set_float32_matmul_precision("highest")
+
+    log(f"Using device: {device}")
+    if distributed:
+        log(f"Distributed run: rank {rank} of {worldSize}")
 
     ensureDirectories(config)
 
     tokenizer = loadTokenizer(config)
     vocabSize = tokenizer.get_vocab_size()
-    trainDataloader, valDataloader = getDataLoaders(config)
+    trainDataloader, valDataloader, trainSampler = getDataLoaders(
+        config,
+        rank=rank,
+        worldSize=worldSize,
+    )
 
     model = buildGpt1(config, vocabSize).to(device)
     actualParameters = countParameters(model)
@@ -176,13 +197,31 @@ def trainModel(config):
         config["numLayers"],
         config["dFf"],
     )
-    print(f"Model parameters: {actualParameters:,} (estimated {estimatedParameters:,})")
-    print(
-        "Effective batch size: "
-        f"{config['microBatchSize'] * config['gradAccumSteps']} sequences "
-        f"({config['microBatchSize']} micro-batch x "
-        f"{config['gradAccumSteps']} accumulation)"
+    log(f"Model parameters: {actualParameters:,} (estimated {estimatedParameters:,})")
+
+    effectiveBatchSize = (
+        config["microBatchSize"] * config["gradAccumSteps"] * worldSize
     )
+    log(
+        "Effective batch size: "
+        f"{effectiveBatchSize} sequences "
+        f"({config['microBatchSize']} micro-batch x "
+        f"{config['gradAccumSteps']} accumulation x "
+        f"{worldSize} data-parallel ranks)"
+    )
+
+    if distributed:
+        ddpOptions = {}
+        if device.type == "cuda":
+            ddpOptions = {
+                "device_ids": [device.index],
+                "output_device": device.index,
+            }
+        model = DDP(
+            model,
+            gradient_as_bucket_view=True,
+            **ddpOptions,
+        )
 
     optimizer = Adam(
         model.parameters(),
@@ -206,43 +245,63 @@ def trainModel(config):
     if config.get("maxSteps") is not None:
         totalSteps = min(totalSteps, config["maxSteps"])
 
-    print(f"Optimizer steps per epoch: {stepsPerEpoch:,}")
+    log(f"Optimizer steps per epoch: {stepsPerEpoch:,}")
+    if distributed:
+        log(
+            "Global tokens per optimizer step: "
+            f"{effectiveBatchSize * config['contextLen']:,}"
+        )
 
     if startEpoch >= config["numEpochs"]:
-        print("Checkpoint is already at the final epoch. Nothing to train.")
+        log("Checkpoint is already at the final epoch. Nothing to train.")
+        cleanupDistributed()
         return
     if config.get("maxSteps") is not None and globalStep >= config["maxSteps"]:
-        print("Checkpoint is already at maxSteps. Nothing to train.")
+        log("Checkpoint is already at maxSteps. Nothing to train.")
+        cleanupDistributed()
         return
 
     totalSteps = max(globalStep + 1, totalSteps)
-    print(f"Planned optimizer steps: {totalSteps:,}")
+    log(f"Planned optimizer steps: {totalSteps:,}")
 
     bestValidationLoss = float("inf")
+    finalValidationLoss = None
+    finalValidationPerplexity = None
     lastValidatedStep = None
     lastSampledStep = None
     lastSavedStep = None
     stopTraining = False
+    trainingStartStep = globalStep
+    trainingStartTime = time.perf_counter()
+    stepDurations = []
 
     for epoch in range(startEpoch, config["numEpochs"]):
         model.train()
+        if trainSampler is not None:
+            trainSampler.set_epoch(epoch)
         batchIterator = iter(trainDataloader)
         remainingSteps = totalSteps - globalStep
         stepsThisEpoch = min(stepsPerEpoch, remainingSteps)
-        progress = tqdm(
-            range(stepsThisEpoch),
-            desc=f"Epoch {epoch:02d}",
-            unit="step",
+        progress = (
+            tqdm(
+                range(stepsThisEpoch),
+                desc=f"Epoch {epoch:02d}",
+                unit="step",
+            )
+            if mainProcess
+            else None
         )
+        progressIterator = progress if progress is not None else range(stepsThisEpoch)
 
-        for _ in progress:
+        for _ in progressIterator:
+            stepStartTime = time.perf_counter()
             learningRate = getLearningRate(globalStep, config, totalSteps)
             setLearningRate(optimizer, learningRate)
 
             optimizer.zero_grad(set_to_none=True)
             accumulatedLoss = 0.0
 
-            for _ in range(config["gradAccumSteps"]):
+            for microStep in range(config["gradAccumSteps"]):
                 try:
                     inputs, labels = next(batchIterator)
                 except StopIteration as error:
@@ -254,102 +313,208 @@ def trainModel(config):
                 inputs = inputs.to(device, non_blocking=True)
                 labels = labels.to(device, non_blocking=True)
 
-                _, loss = model(inputs, labels)
-                (loss / config["gradAccumSteps"]).backward()
+                syncContext = (
+                    model.no_sync()
+                    if distributed and microStep < config["gradAccumSteps"] - 1
+                    else nullcontext()
+                )
+                with syncContext:
+                    _, loss = model(inputs, labels)
+                    (loss / config["gradAccumSteps"]).backward()
                 accumulatedLoss += loss.item()
 
-            clip_grad_norm_(model.parameters(), config["gradClip"])
+            gradientNorm = clip_grad_norm_(model.parameters(), config["gradClip"])
             optimizer.step()
+            stepDurations.append(time.perf_counter() - stepStartTime)
             globalStep += 1
 
             averageLoss = accumulatedLoss / config["gradAccumSteps"]
-            progress.set_postfix(
-                {
-                    "loss": f"{averageLoss:.4f}",
-                    "lr": f"{learningRate:.2e}",
-                }
-            )
+            if progress is not None:
+                progress.set_postfix(
+                    {
+                        "loss": f"{averageLoss:.4f}",
+                        "lr": f"{learningRate:.2e}",
+                    }
+                )
 
             if globalStep % config["logEvery"] == 0:
-                print(
+                if distributed:
+                    averageLoss = meanAcrossRanks(averageLoss, device)
+                log(
                     f"step {globalStep:7d} | loss {averageLoss:.4f} | "
-                    f"lr {learningRate:.2e}"
+                    f"lr {learningRate:.2e} | grad norm {gradientNorm.item():.3f}"
                 )
 
             if globalStep % config["valEvery"] == 0:
-                validationLoss, validationPerplexity = runValidation(
-                    model,
-                    valDataloader,
-                    device,
-                    config.get("maxValBatches"),
-                )
-                bestValidationLoss = min(bestValidationLoss, validationLoss)
+                barrier()
+                if mainProcess:
+                    validationLoss, validationPerplexity = runValidation(
+                        unwrapModel(model),
+                        valDataloader,
+                        device,
+                        config.get("maxValBatches"),
+                    )
+                    bestValidationLoss = min(bestValidationLoss, validationLoss)
+                    finalValidationLoss = validationLoss
+                    finalValidationPerplexity = validationPerplexity
+                    log(
+                        f"step {globalStep:7d} | val loss {validationLoss:.4f} | "
+                        f"val perplexity {validationPerplexity:.2f}"
+                    )
                 lastValidatedStep = globalStep
-                print(
-                    f"step {globalStep:7d} | val loss {validationLoss:.4f} | "
-                    f"val perplexity {validationPerplexity:.2f}"
-                )
+                barrier()
 
-            if globalStep % config["sampleEvery"] == 0:
-                sampleText = generateSample(
-                    model,
-                    tokenizer,
-                    device,
-                    config["samplePrompt"],
-                    config,
-                )
+            if config.get("sampleDuringTraining", True) and (
+                globalStep % config["sampleEvery"] == 0
+            ):
+                barrier()
+                if mainProcess:
+                    sampleText = generateSample(
+                        unwrapModel(model),
+                        tokenizer,
+                        device,
+                        config["samplePrompt"],
+                        config,
+                    )
+                    log(f"sample: {sampleText}")
                 lastSampledStep = globalStep
-                print(f"sample: {sampleText}")
+                barrier()
 
             if globalStep % config["saveEvery"] == 0:
-                saveCheckpoint(model, optimizer, config, epoch, globalStep)
-                pruneCheckpoints(config)
+                barrier()
+                if mainProcess:
+                    saveCheckpoint(model, optimizer, config, epoch, globalStep)
+                    pruneCheckpoints(config)
                 lastSavedStep = globalStep
+                barrier()
 
             if globalStep >= totalSteps:
                 stopTraining = True
                 break
 
-        progress.close()
+        if progress is not None:
+            progress.close()
         model.eval()
 
         if lastValidatedStep != globalStep:
-            validationLoss, validationPerplexity = runValidation(
-                model,
-                valDataloader,
-                device,
-                config.get("maxValBatches"),
-            )
-            bestValidationLoss = min(bestValidationLoss, validationLoss)
+            barrier()
+            if mainProcess:
+                validationLoss, validationPerplexity = runValidation(
+                    unwrapModel(model),
+                    valDataloader,
+                    device,
+                    config.get("maxValBatches"),
+                )
+                bestValidationLoss = min(bestValidationLoss, validationLoss)
+                finalValidationLoss = validationLoss
+                finalValidationPerplexity = validationPerplexity
+                log(
+                    f"epoch {epoch:02d} | val loss {validationLoss:.4f} | "
+                    f"val perplexity {validationPerplexity:.2f}"
+                )
             lastValidatedStep = globalStep
-            print(
-                f"epoch {epoch:02d} | val loss {validationLoss:.4f} | "
-                f"val perplexity {validationPerplexity:.2f}"
-            )
+            barrier()
 
         if config.get("sampleDuringTraining", True) and lastSampledStep != globalStep:
-            sampleText = generateSample(
-                model,
-                tokenizer,
-                device,
-                config["samplePrompt"],
-                config,
-            )
+            barrier()
+            if mainProcess:
+                sampleText = generateSample(
+                    unwrapModel(model),
+                    tokenizer,
+                    device,
+                    config["samplePrompt"],
+                    config,
+                )
+                log(f"sample: {sampleText}")
             lastSampledStep = globalStep
-            print(f"sample: {sampleText}")
+            barrier()
 
         if lastSavedStep != globalStep:
-            saveCheckpoint(model, optimizer, config, epoch, globalStep)
-            pruneCheckpoints(config)
+            barrier()
+            if mainProcess:
+                saveCheckpoint(model, optimizer, config, epoch, globalStep)
+                pruneCheckpoints(config)
             lastSavedStep = globalStep
+            barrier()
 
         if stopTraining or globalStep >= totalSteps:
             break
 
+    elapsedSeconds = time.perf_counter() - trainingStartTime
+    stepsCompleted = globalStep - trainingStartStep
+    tokensCompleted = stepsCompleted * effectiveBatchSize * config["contextLen"]
+    tokensPerSecond = (
+        tokensCompleted / elapsedSeconds if elapsedSeconds > 0 else 0.0
+    )
+
+    steadyStepDurations = (
+        stepDurations[10:] if len(stepDurations) > 10 else stepDurations
+    )
+    steadyMeanStepSeconds = (
+        sum(steadyStepDurations) / len(steadyStepDurations)
+        if steadyStepDurations
+        else 0.0
+    )
+    steadyTokensPerSecond = (
+        effectiveBatchSize * config["contextLen"] / steadyMeanStepSeconds
+        if steadyMeanStepSeconds > 0
+        else 0.0
+    )
+
     bestValidationText = (
         f"{bestValidationLoss:.4f}" if math.isfinite(bestValidationLoss) else "n/a"
     )
-    print(f"Training complete. Best validation loss: {bestValidationText}")
+    log(f"Training complete. Best validation loss: {bestValidationText}")
+    log(
+        f"Throughput: {tokensCompleted:,} tokens in "
+        f"{elapsedSeconds:.2f}s = {tokensPerSecond:,.2f} tokens/s"
+    )
+    if stepDurations:
+        log(
+            f"Steady-state step time: {steadyMeanStepSeconds * 1000:.2f} ms | "
+            f"{steadyTokensPerSecond:,.2f} tokens/s"
+        )
+
+    peakAllocatedBytes = None
+    peakReservedBytes = None
+    if device.type == "cuda":
+        peakAllocatedBytes = torch.cuda.max_memory_allocated(device)
+        peakReservedBytes = torch.cuda.max_memory_reserved(device)
+        log(f"Peak allocated GPU memory: {peakAllocatedBytes / 1e9:.3f} GB")
+        log(f"Peak reserved GPU memory: {peakReservedBytes / 1e9:.3f} GB")
+
+    if mainProcess:
+        summary = {
+            "worldSize": worldSize,
+            "device": str(device),
+            "microBatchSize": config["microBatchSize"],
+            "gradAccumSteps": config["gradAccumSteps"],
+            "effectiveBatchSize": effectiveBatchSize,
+            "contextLen": config["contextLen"],
+            "globalStep": globalStep,
+            "stepsCompleted": stepsCompleted,
+            "tokensCompleted": tokensCompleted,
+            "elapsedSeconds": elapsedSeconds,
+            "tokensPerSecond": tokensPerSecond,
+            "steadyMeanStepMs": steadyMeanStepSeconds * 1000,
+            "steadyTokensPerSecond": steadyTokensPerSecond,
+            "timedSteps": len(stepDurations),
+            "steadySteps": len(steadyStepDurations),
+            "bestValidationLoss": (
+                bestValidationLoss if math.isfinite(bestValidationLoss) else None
+            ),
+            "finalValidationLoss": finalValidationLoss,
+            "finalValidationPerplexity": finalValidationPerplexity,
+            "peakAllocatedBytes": peakAllocatedBytes,
+            "peakReservedBytes": peakReservedBytes,
+            "checkpointing": config.get("useActivationCheckpointing", False),
+        }
+        summaryPath = Path(config["weightsDir"]) / "run_summary.json"
+        summaryPath.parent.mkdir(parents=True, exist_ok=True)
+        summaryPath.write_text(json.dumps(summary, indent=2) + "\n")
+        log(f"Wrote run summary to {summaryPath}")
+
+    cleanupDistributed()
 
 
 def parseArgs():
@@ -366,6 +531,11 @@ def parseArgs():
     parser.add_argument("--grad-accum-steps", type=int, default=None)
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--warmup-steps", type=int, default=None)
+    parser.add_argument("--max-val-batches", type=int, default=None)
+    parser.add_argument("--log-every", type=int, default=None)
+    parser.add_argument("--val-every", type=int, default=None)
+    parser.add_argument("--save-every", type=int, default=None)
     parser.add_argument("--device", default=None)
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--weights-dir", default=None)
@@ -390,6 +560,16 @@ def parseArgs():
         config["lr"] = args.lr
     if args.seed is not None:
         config["seed"] = args.seed
+    if args.warmup_steps is not None:
+        config["warmupSteps"] = args.warmup_steps
+    if args.max_val_batches is not None:
+        config["maxValBatches"] = args.max_val_batches
+    if args.log_every is not None:
+        config["logEvery"] = args.log_every
+    if args.val_every is not None:
+        config["valEvery"] = args.val_every
+    if args.save_every is not None:
+        config["saveEvery"] = args.save_every
     if args.resume is not None:
         config["preload"] = args.resume
 

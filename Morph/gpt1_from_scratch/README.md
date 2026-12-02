@@ -14,6 +14,8 @@ https://arxiv.org/abs/1801.06146
 
 ### Pretraining
 
+`torchrun` starts one process per GPU. `distributed.py` initializes NCCL and selects `LOCAL_RANK`; `DistributedSampler` gives each rank a disjoint shard and reshuffles it every epoch. DDP all-reduces gradients during the final micro-batch backward, while earlier micro-batches use `no_sync` to avoid redundant communication. Rank 0 logs, validates, samples, and writes checkpoints; barriers keep the other ranks from starting the next step early. DDP replicates the model, gradients, and Adam state on every GPU; only the data is sharded.
+
 ### Generation
 
 ## Implementation Checklist
@@ -78,9 +80,28 @@ CPU baseline for reference: 2,229.03 ms/step, 229.70 tok/s, 2.15 GiB timeline pe
 
 ## Experiments
 
-| Run | Config | Steps | Val loss | Notes |
-|---|---|---|---|---|
-| — | — | — | — | — |
+GPT-1 116M on TinyStories (40k BPE, 462M train tokens), FP32, `T=512`, on Modal B200s. The full run uses the paper optimizer: Adam, lr `2.5e-4`, 2,000-step warmup, cosine decay, grad clip `1.0`, weight decay `0.01`. Per-GPU batch 8 with no gradient accumulation gives a global batch of 64 sequences (32,768 tokens).
+
+| Run | GPUs | Global batch | Steps | Final val loss | Steady step | Steady tokens/s | Peak alloc/GPU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Throughput check | 1 | 8 | 100 | 5.299* | 82.99 ms | 49,358 | 11.75 GB |
+| Full epoch | 8 | 64 | 14,108 | 4.454 | 88.70 ms | 369,411 | 12.22 GB |
+
+The 8× run reaches 7.48× the single-GPU B=8 rate (93.5% of linear scaling); DDP adds 6.9% to step time. End-to-end throughput including validation and checkpointing is 359,985 tok/s, and the training loop took 21.4 minutes. Best validation loss was 4.438 (final perplexity 85.99). The checkpoint is `weights/full/gpt1_step_0014108.pt` in the `gpt1-training` Modal volume. Short 20-step smoke tests measured 91,984 tok/s on 2× B200 (1.86×) and 362,053 tok/s on 8× B200 before the full run.
+
+\*The single-GPU row uses a 100-step schedule with a 10-step warmup, so its loss is not comparable to the full epoch.
+
+Validation uses a fixed sample of 20 batches × 16 sequences, not the full 4.6M-token validation split. This is one epoch on TinyStories, about 4 tokens per parameter, not a reproduction of the paper's 100-epoch BooksCorpus schedule.
+
+    # Prepare TinyStories once
+    modal run modal_train.py --mode prepare
+
+    # Full 8× B200 epoch
+    modal run modal_train.py --mode full
+
+    # Fetch the summary and final checkpoint
+    modal volume get gpt1-training weights/full/run_summary.json .
+    modal volume get gpt1-training weights/full/gpt1_step_0014108.pt .
 
 ## Open Questions
 
