@@ -16,6 +16,8 @@ https://arxiv.org/abs/1801.06146
 
 `torchrun` starts one process per GPU. `distributed.py` initializes NCCL and selects `LOCAL_RANK`; `DistributedSampler` gives each rank a disjoint shard and reshuffles it every epoch. DDP all-reduces gradients during the final micro-batch backward, while earlier micro-batches use `no_sync` to avoid redundant communication. Rank 0 logs, validates, samples, and writes checkpoints; barriers keep the other ranks from starting the next step early. DDP replicates the model, gradients, and Adam state on every GPU; only the data is sharded.
 
+`--zero1` replaces DDP with a true ZeRO-1 engine (`zero1.py`). Parameters and gradients stay replicated, but Adam's `exp_avg` and `exp_avg_sq` are flattened into one buffer and partitioned across ranks. Each step reduce-scatters gradients, applies Adam to the owned slice, then all-gathers the updated parameters. Communication volume matches DDP's all-reduce, while optimizer memory drops from `2Ψ` to `2Ψ/N`: at 8 GPUs the 116M-parameter model saves about 0.81 GB of Adam state per GPU. The engine is FP32-only. ZeRO-1 checkpoints store the consolidated optimizer state and can resume at a different world size; resuming across DDP and ZeRO-1 transfers weights only and restarts Adam moments. `zero1_parity.py` compares the two paths on identical inputs.
+
 ### Generation
 
 ## Implementation Checklist
@@ -109,8 +111,17 @@ Validation uses a fixed sample of 20 batches × 16 sequences, not the full 4.6M-
     # Prepare TinyStories once
     modal run modal_train.py --mode prepare
 
-    # Full 8× B200 epoch
+    # Full 8× B200 epoch on DDP
     modal run modal_train.py --mode full
+
+    # Same run with ZeRO-1 (same flags; `resume` can start from a DDP checkpoint)
+    modal run modal_train.py --mode zero1full
+
+    # 20-step DDP-vs-ZeRO-1 benchmark: loss, memory, tokens/s
+    modal run modal_train.py --mode zero1bench
+
+    # 2× B200 NCCL parity check for the ZeRO-1 engine
+    modal run modal_train.py --mode zero1parity
 
     # Fetch the summary and final checkpoint
     modal volume get gpt1-training weights/full/run_summary.json .

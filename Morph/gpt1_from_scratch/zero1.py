@@ -71,7 +71,7 @@ class Zero1Engine:
                 )
             self.worldSize = dist.get_world_size()
             self.rank = dist.get_rank()
-            self.useNativeCollectives = dist.get_backend() == "nccl"
+            self.useNativeCollectives = "nccl" in str(dist.get_backend()).lower()
         else:
             self.worldSize = 1
             self.rank = 0
@@ -309,6 +309,11 @@ class Zero1Engine:
             raise ValueError(
                 f"Unsupported optimizer state format: {state.get('format')!r}"
             )
+        if int(state.get("formatVersion", 0)) != 1:
+            raise ValueError(
+                "Unsupported ZeRO-1 optimizer state version: "
+                f"{state.get('formatVersion')!r}"
+            )
         if int(state["totalNumel"]) != self.totalNumel:
             raise ValueError(
                 f"Optimizer state has {state['totalNumel']:,} parameters; "
@@ -322,6 +327,15 @@ class Zero1Engine:
 
         fullExpAvg = state["expAvg"].detach().cpu()
         fullExpAvgSq = state["expAvgSq"].detach().cpu()
+        if (
+            fullExpAvg.numel() < self.totalNumel
+            or fullExpAvgSq.numel() < self.totalNumel
+        ):
+            raise ValueError(
+                "ZeRO-1 optimizer state is truncated: "
+                f"{fullExpAvg.numel():,} / {fullExpAvgSq.numel():,} moments "
+                f"for {self.totalNumel:,} parameters"
+            )
 
         # Resuming with a different world size can change the padded length.
         if fullExpAvg.numel() < self.paddedNumel:

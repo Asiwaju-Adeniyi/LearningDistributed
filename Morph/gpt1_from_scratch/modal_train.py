@@ -559,6 +559,11 @@ def zero1Benchmark(
         ),
         "zero1Active": bool(zero1Summary.get("zero1")),
         "ddpIsDdp": not bool(ddpSummary.get("zero1")),
+        "shardMatchesExpected": (
+            parameters is not None
+            and optimizerShardNumel is not None
+            and optimizerShardNumel == math.ceil(parameters / 8)
+        ),
         "steadyTokensPerSecondRatio": (
             zero1TokensPerSecond / ddpTokensPerSecond
             if ddpTokensPerSecond > 0
@@ -571,6 +576,7 @@ def zero1Benchmark(
         comparison["lossWithinTolerance"]
         and comparison["zero1Active"]
         and comparison["ddpIsDdp"]
+        and comparison["shardMatchesExpected"]
     )
 
     result = {
