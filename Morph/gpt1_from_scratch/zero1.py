@@ -136,6 +136,7 @@ class Zero1Engine:
         self.expAvg = torch.zeros(self.chunkSize, dtype=dtype, device=device)
         self.expAvgSq = torch.zeros(self.chunkSize, dtype=dtype, device=device)
         self.stepCount = 0
+        self._gradientsReduced = False
 
         # torch.optim-style attribute so the existing setLearningRate helper
         # works without a special case.
@@ -159,11 +160,18 @@ class Zero1Engine:
         the engine owns zeroing instead.
         """
         self.flatGrad.zero_()
+        self._gradientsReduced = False
 
     def reduceScatterGradients(self):
         """Sum gradients across ranks and keep only this rank's slice."""
         if self.worldSize == 1:
             return
+
+        if self._gradientsReduced:
+            raise RuntimeError(
+                "Gradients were already reduce-scattered; "
+                "call zeroGrad() before the next optimizer step"
+            )
 
         if self.useNativeCollectives:
             dist.reduce_scatter_tensor(
@@ -180,12 +188,21 @@ class Zero1Engine:
 
         # DDP averages gradients; reduce-scatter sums them.
         self.gradShard.div_(self.worldSize)
+        self._gradientsReduced = True
+
+    def _requireReducedGradients(self):
+        if self.worldSize > 1 and not self._gradientsReduced:
+            raise RuntimeError(
+                "Gradients must be reduce-scattered before clipping or "
+                "stepping; call reduceScatterGradients() first"
+            )
 
     def clipGradNorm(self, maxNorm):
         """Clip the sharded gradient by the global norm.
 
         Returns the pre-clip norm, matching clip_grad_norm_'s return value.
         """
+        self._requireReducedGradients()
         localSquaredNorm = self.gradShard.pow(2).sum()
         if self.worldSize > 1:
             dist.all_reduce(localSquaredNorm, op=dist.ReduceOp.SUM)
@@ -200,6 +217,7 @@ class Zero1Engine:
 
     def step(self):
         """Run Adam on the owned slice, then synchronize full parameters."""
+        self._requireReducedGradients()
         group = self.param_groups[0]
         learningRate = group["lr"]
         beta1, beta2 = group["betas"]

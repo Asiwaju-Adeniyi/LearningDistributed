@@ -104,6 +104,17 @@ Short 50–100 step benchmarks on the same data, `B=8`, `A=1`, no activation che
 
 At a fixed global batch of 64, accumulation trades speed for memory: `B=8/A=1` reaches 366,187 tok/s at 12.22 GB/GPU, `B=4/A=2` 332,802 tok/s at 7.50 GB, `B=2/A=4` 227,979 tok/s at 4.95 GB, and `B=1/A=8` 126,907 tok/s at 3.66 GB. One GPU doing the same 64-sequence optimizer math (`B=8/A=8`) reaches 50,095 tok/s, so the node is 7.31× faster at equal global batch. The full 465 MB gradient all-reduce and the micro-batch sweep are visualized in [`profiler_logs/ddp/explainer.html`](profiler_logs/ddp/explainer.html); regenerate it with `python profiling/explain_ddp.py`.
 
+### ZeRO-1
+
+20-step runs on the same `B200:8` allocation, `B=8`, `A=1`, global batch 64, with checkpointing disabled so peak memory measures training only. DDP and ZeRO-1 start from the same seed and model initialization.
+
+| Run | Final loss | Peak alloc/GPU | Peak reserved/GPU | Steady step | Steady tokens/s |
+|---|---:|---:|---:|---:|---:|
+| DDP | 7.8986 | 12.22 GB | 12.77 GB | 87.58 ms | 374,144 |
+| ZeRO-1 | 7.8986 | 11.42 GB | 11.75 GB | 81.90 ms | 400,095 |
+
+The two loss trajectories agree to 2.4e-7 max absolute difference across all 20 steps, and the optimizer shard is exactly 14,521,152 parameters (`116,169,216 / 8`). ZeRO-1 lowers peak allocated memory by 0.80 GB/GPU and peak reserved memory by 1.03 GB/GPU, matching the 0.81 GB of Adam moments that move off each GPU. Steady-state throughput was 6.9% higher for ZeRO-1 in this back-to-back run; total wall time is not comparable because the first run paid the one-time CUDA initialization. A separate 2×B200 NCCL parity check reports a 4.8e-7 max loss difference, 1.0e-7 relative gradient-norm difference, and 5.2e-6 relative parameter L2 difference over 5 steps. Raw results: [`profiler_logs/zero1/zero1_benchmark.json`](profiler_logs/zero1/zero1_benchmark.json) and [`profiler_logs/zero1/zero1_parity.json`](profiler_logs/zero1/zero1_parity.json).
+
 \*The single-GPU row uses a 100-step schedule with a 10-step warmup, so its loss is not comparable to the full epoch.
 
 Validation uses a fixed sample of 20 batches × 16 sequences, not the full 4.6M-token validation split. This is one epoch on TinyStories, about 4 tokens per parameter, not a reproduction of the paper's 100-epoch BooksCorpus schedule.
@@ -114,8 +125,12 @@ Validation uses a fixed sample of 20 batches × 16 sequences, not the full 4.6M-
     # Full 8× B200 epoch on DDP
     modal run modal_train.py --mode full
 
-    # Same run with ZeRO-1 (same flags; `resume` can start from a DDP checkpoint)
+    # Same run with ZeRO-1 (same flags)
     modal run modal_train.py --mode zero1full
+
+    # Continue the DDP checkpoint under ZeRO-1 (weights only; Adam restarts)
+    modal run modal_train.py --mode zero1full --epochs 2 \
+      --resume /training/weights/full/gpt1_step_0014108.pt
 
     # 20-step DDP-vs-ZeRO-1 benchmark: loss, memory, tokens/s
     modal run modal_train.py --mode zero1bench
