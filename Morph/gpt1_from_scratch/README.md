@@ -87,7 +87,20 @@ GPT-1 116M on TinyStories (40k BPE, 462M train tokens), FP32, `T=512`, on Modal 
 | Throughput check | 1 | 8 | 100 | 5.299* | 82.99 ms | 49,358 | 11.75 GB |
 | Full epoch | 8 | 64 | 14,108 | 4.454 | 88.70 ms | 369,411 | 12.22 GB |
 
-The 8× run reaches 7.48× the single-GPU B=8 rate (93.5% of linear scaling); DDP adds 6.9% to step time. End-to-end throughput including validation and checkpointing is 359,985 tok/s, and the training loop took 21.4 minutes. Best validation loss was 4.438 (final perplexity 85.99). The checkpoint is `weights/full/gpt1_step_0014108.pt` in the `gpt1-training` Modal volume. Short 20-step smoke tests measured 91,984 tok/s on 2× B200 (1.86×) and 362,053 tok/s on 8× B200 before the full run.
+The full epoch ran at 369,411 tok/s, 7.48× the separate one-GPU reference (93.5% of linear); DDP adds 6.9% to step time. End-to-end throughput including validation and checkpointing is 359,985 tok/s, and the training loop took 21.4 minutes. Best validation loss was 4.438 (final perplexity 85.99). The checkpoint is `weights/full/gpt1_step_0014108.pt` in the `gpt1-training` Modal volume.
+
+### Distributed scaling
+
+Short 50–100 step benchmarks on the same data, `B=8`, `A=1`, no activation checkpointing. The matched one-GPU baseline is the sweep's `B=8` run; the full epoch used its own reference run.
+
+| GPUs | Global batch | Steady step | Steady tokens/s | Speedup | Linear | Peak alloc/GPU |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 8 | 84.86 ms | 48,270 | 1.00× | 100% | 11.75 GB |
+| 2 | 16 | 87.44 ms | 93,691 | 1.94× | 97.0% | 12.22 GB |
+| 4 | 32 | 88.71 ms | 184,697 | 3.83× | 95.7% | 12.22 GB |
+| 8 | 64 | 89.48 ms | 366,187 | 7.59× | 94.8% | 12.22 GB |
+
+At a fixed global batch of 64, accumulation trades speed for memory: `B=8/A=1` reaches 366,187 tok/s at 12.22 GB/GPU, `B=4/A=2` 332,802 tok/s at 7.50 GB, `B=2/A=4` 227,979 tok/s at 4.95 GB, and `B=1/A=8` 126,907 tok/s at 3.66 GB. One GPU doing the same 64-sequence optimizer math (`B=8/A=8`) reaches 50,095 tok/s, so the node is 7.31× faster at equal global batch. The full 465 MB gradient all-reduce and the micro-batch sweep are visualized in [`profiler_logs/ddp/explainer.html`](profiler_logs/ddp/explainer.html); regenerate it with `python profiling/explain_ddp.py`.
 
 \*The single-GPU row uses a 100-step schedule with a 10-step warmup, so its loss is not comparable to the full epoch.
 

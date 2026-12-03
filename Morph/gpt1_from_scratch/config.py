@@ -146,6 +146,7 @@ def getConfig(preset="run", dataDir=None, weightsDir=None):
 
     config = dict(PRESETS[preset])
     config["preset"] = preset
+    config.setdefault("zero1", False)
 
     if dataDir is None:
         # paper and run use the same tokenizer/token files. Keep the tiny

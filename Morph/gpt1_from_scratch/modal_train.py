@@ -1,5 +1,7 @@
-"""Prepare TinyStories and run GPT-1 DDP training on Modal."""
+"""Prepare TinyStories and run GPT-1 DDP or ZeRO-1 training on Modal."""
 
+import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -27,6 +29,11 @@ image = (
     .add_local_file(str(SUPPORT_DIR / "dataset.py"), remote_path=f"{REMOTE_ROOT}/dataset.py")
     .add_local_file(str(SUPPORT_DIR / "tokenizer.py"), remote_path=f"{REMOTE_ROOT}/tokenizer.py")
     .add_local_file(str(SUPPORT_DIR / "train.py"), remote_path=f"{REMOTE_ROOT}/train.py")
+    .add_local_file(str(SUPPORT_DIR / "zero1.py"), remote_path=f"{REMOTE_ROOT}/zero1.py")
+    .add_local_file(
+        str(SUPPORT_DIR / "zero1_parity.py"),
+        remote_path=f"{REMOTE_ROOT}/zero1_parity.py",
+    )
     .add_local_file(
         str(SUPPORT_DIR / "distributed.py"),
         remote_path=f"{REMOTE_ROOT}/distributed.py",
@@ -35,10 +42,28 @@ image = (
         str(SUPPORT_DIR / "prepare_data.py"),
         remote_path=f"{REMOTE_ROOT}/prepare_data.py",
     )
+    .add_local_file(
+        str(SUPPORT_DIR / "profiling" / "allreduce_bench.py"),
+        remote_path=f"{REMOTE_ROOT}/allreduce_bench.py",
+    )
 )
 
 app = modal.App("gpt1-training")
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
+
+
+def trainingEnvironment():
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "NCCL_DEBUG": "WARN",
+            "NCCL_IB_DISABLE": "1",
+            "OMP_NUM_THREADS": "1",
+            "PYTHONUNBUFFERED": "1",
+            "TORCH_NCCL_ASYNC_ERROR_HANDLING": "1",
+        }
+    )
+    return environment
 
 
 def launchTraining(
@@ -55,6 +80,10 @@ def launchTraining(
     save_every: int,
     resume: str,
     sample: bool,
+    benchmark: bool = False,
+    schedule_total_steps: int = 0,
+    loss_log: str = "",
+    zero1: bool = False,
 ):
     run_weights_dir = f"{WEIGHTS_DIR}/{run_name}"
     command = [
@@ -89,19 +118,18 @@ def launchTraining(
         command.extend(["--max-steps", str(max_steps)])
     if resume:
         command.extend(["--resume", resume])
+    if benchmark:
+        command.append("--benchmark")
+    if zero1:
+        command.append("--zero1")
+    if schedule_total_steps > 0:
+        command.extend(["--schedule-total-steps", str(schedule_total_steps)])
+    if loss_log:
+        command.extend(["--loss-log", loss_log])
     if not sample:
         command.append("--no-sample")
 
-    environment = os.environ.copy()
-    environment.update(
-        {
-            "NCCL_DEBUG": "WARN",
-            "NCCL_IB_DISABLE": "1",
-            "OMP_NUM_THREADS": "1",
-            "PYTHONUNBUFFERED": "1",
-            "TORCH_NCCL_ASYNC_ERROR_HANDLING": "1",
-        }
-    )
+    environment = trainingEnvironment()
 
     try:
         subprocess.run(
@@ -170,6 +198,10 @@ def train1(
     save_every: int = 100000,
     resume: str = "",
     sample: bool = False,
+    benchmark: bool = False,
+    schedule_total_steps: int = 0,
+    loss_log: str = "",
+    zero1: bool = False,
 ):
     return launchTraining(
         1,
@@ -185,6 +217,10 @@ def train1(
         save_every,
         resume,
         sample,
+        benchmark,
+        schedule_total_steps,
+        loss_log,
+        zero1=zero1,
     )
 
 
@@ -210,6 +246,10 @@ def train2(
     save_every: int = 100000,
     resume: str = "",
     sample: bool = False,
+    benchmark: bool = False,
+    schedule_total_steps: int = 0,
+    loss_log: str = "",
+    zero1: bool = False,
 ):
     return launchTraining(
         2,
@@ -225,6 +265,58 @@ def train2(
         save_every,
         resume,
         sample,
+        benchmark,
+        schedule_total_steps,
+        loss_log,
+        zero1=zero1,
+    )
+
+
+@app.function(
+    image=image,
+    gpu="B200:4",
+    cpu=32,
+    memory=65536,
+    timeout=1800,
+    volumes={"/training": volume},
+    retries=0,
+)
+def train4(
+    run_name: str = "scale4_b8",
+    max_steps: int = 0,
+    epochs: int = 1,
+    micro_batch_size: int = 8,
+    grad_accum_steps: int = 1,
+    warmup_steps: int = 2000,
+    max_val_batches: int = 20,
+    log_every: int = 50,
+    val_every: int = 1000,
+    save_every: int = 100000,
+    resume: str = "",
+    sample: bool = False,
+    benchmark: bool = False,
+    schedule_total_steps: int = 0,
+    loss_log: str = "",
+    zero1: bool = False,
+):
+    return launchTraining(
+        4,
+        run_name,
+        max_steps,
+        epochs,
+        micro_batch_size,
+        grad_accum_steps,
+        warmup_steps,
+        max_val_batches,
+        log_every,
+        val_every,
+        save_every,
+        resume,
+        sample,
+        benchmark,
+        schedule_total_steps,
+        loss_log,
+        zero1=zero1,
     )
 
 
@@ -250,6 +342,10 @@ def train8(
     save_every: int = 100000,
     resume: str = "",
     sample: bool = False,
+    benchmark: bool = False,
+    schedule_total_steps: int = 0,
+    loss_log: str = "",
+    zero1: bool = False,
 ):
     return launchTraining(
         8,
@@ -265,7 +361,401 @@ def train8(
         save_every,
         resume,
         sample,
+        benchmark,
+        schedule_total_steps,
+        loss_log,
+        zero1=zero1,
     )
+
+
+def readLossHistory(path: Path):
+    if not path.exists():
+        return []
+    records = []
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        record = json.loads(line)
+        if "loss" in record:
+            records.append(record)
+    return records
+
+
+def compareLossHistories(left, right):
+    leftLosses = [record["loss"] for record in left]
+    rightLosses = [record["loss"] for record in right]
+    count = min(len(leftLosses), len(rightLosses))
+    if count == 0:
+        return {
+            "count": 0,
+            "maxAbsoluteDifference": None,
+            "maxRelativeDifference": None,
+        }
+
+    maxAbsoluteDifference = max(
+        abs(leftLosses[index] - rightLosses[index])
+        for index in range(count)
+    )
+    scale = max(max(abs(value) for value in leftLosses[:count]), 1e-12)
+    return {
+        "count": count,
+        "maxAbsoluteDifference": maxAbsoluteDifference,
+        "maxRelativeDifference": maxAbsoluteDifference / scale,
+        "leftFinalLoss": leftLosses[count - 1],
+        "rightFinalLoss": rightLosses[count - 1],
+    }
+
+
+@app.function(
+    image=image,
+    gpu="B200:2",
+    cpu=32,
+    memory=65536,
+    timeout=1800,
+    volumes={"/training": volume},
+    retries=0,
+)
+def zero1Parity(
+    steps: int = 5,
+    micro_batch_size: int = 2,
+    seq_len: int = 64,
+    tolerance: float = 1e-4,
+):
+    """Run the DDP-vs-ZeRO-1 parity check with NCCL on two B200s."""
+    outputPath = Path(f"{WEIGHTS_DIR}/zero1/parity.json")
+    outputPath.parent.mkdir(parents=True, exist_ok=True)
+    outputPath.unlink(missing_ok=True)
+
+    command = [
+        "torchrun",
+        "--standalone",
+        "--nproc-per-node=2",
+        "zero1_parity.py",
+        "--preset",
+        "smoke",
+        "--steps",
+        str(steps),
+        "--micro-batch-size",
+        str(micro_batch_size),
+        "--seq-len",
+        str(seq_len),
+        "--device",
+        "cuda",
+        "--output",
+        str(outputPath),
+        "--tolerance",
+        str(tolerance),
+    ]
+    completed = subprocess.run(
+        command,
+        cwd=REMOTE_ROOT,
+        env=trainingEnvironment(),
+    )
+    volume.commit()
+
+    if outputPath.exists():
+        result = json.loads(outputPath.read_text())
+    else:
+        result = {"error": "Parity output was not written"}
+    result["returnCode"] = completed.returncode
+    return result
+
+
+def runZero1BenchmarkRun(
+    nproc: int,
+    run_name: str,
+    max_steps: int,
+    micro_batch_size: int,
+    grad_accum_steps: int,
+    zero1: bool,
+):
+    run_weights_dir = Path(WEIGHTS_DIR) / run_name
+    run_weights_dir.mkdir(parents=True, exist_ok=True)
+    loss_log = run_weights_dir / "loss_history.jsonl"
+    loss_log.unlink(missing_ok=True)
+
+    summary_text = launchTraining(
+        nproc=nproc,
+        run_name=run_name,
+        max_steps=max_steps,
+        epochs=1,
+        micro_batch_size=micro_batch_size,
+        grad_accum_steps=grad_accum_steps,
+        warmup_steps=10,
+        max_val_batches=1,
+        log_every=1,
+        val_every=100000,
+        save_every=100000,
+        resume="",
+        sample=False,
+        benchmark=True,
+        loss_log=str(loss_log),
+        zero1=zero1,
+    )
+    return json.loads(summary_text), readLossHistory(loss_log)
+
+
+@app.function(
+    image=image,
+    gpu="B200:8",
+    cpu=64,
+    memory=131072,
+    timeout=3600,
+    volumes={"/training": volume},
+    retries=0,
+)
+def zero1Benchmark(
+    max_steps: int = 20,
+    micro_batch_size: int = 8,
+    grad_accum_steps: int = 1,
+    loss_tolerance: float = 1e-2,
+):
+    """Compare DDP and ZeRO-1 on the same 8-GPU workload."""
+    runs = {}
+    for mode, use_zero1 in (("ddp", False), ("zero1", True)):
+        summary, lossHistory = runZero1BenchmarkRun(
+            8,
+            f"zero1_bench_{mode}",
+            max_steps,
+            micro_batch_size,
+            grad_accum_steps,
+            use_zero1,
+        )
+        runs[mode] = {
+            "summary": summary,
+            "lossHistory": lossHistory,
+        }
+
+    ddpSummary = runs["ddp"]["summary"]
+    zero1Summary = runs["zero1"]["summary"]
+    lossComparison = compareLossHistories(
+        runs["ddp"]["lossHistory"],
+        runs["zero1"]["lossHistory"],
+    )
+
+    def savings(field):
+        ddpValue = ddpSummary.get(field)
+        zero1Value = zero1Summary.get(field)
+        if ddpValue is None or zero1Value is None:
+            return None
+        return ddpValue - zero1Value
+
+    ddpTokensPerSecond = ddpSummary.get("steadyTokensPerSecond") or 0.0
+    zero1TokensPerSecond = zero1Summary.get("steadyTokensPerSecond") or 0.0
+    parameters = ddpSummary.get("parameters")
+    optimizerShardNumel = zero1Summary.get("optimizerShardNumel")
+
+    comparison = {
+        "parameters": parameters,
+        "optimizerShardNumel": optimizerShardNumel,
+        "expectedShardNumel": (
+            math.ceil(parameters / 8) if parameters else None
+        ),
+        "loss": lossComparison,
+        "lossWithinTolerance": (
+            lossComparison.get("maxRelativeDifference") is not None
+            and lossComparison["maxRelativeDifference"] <= loss_tolerance
+        ),
+        "zero1Active": bool(zero1Summary.get("zero1")),
+        "ddpIsDdp": not bool(ddpSummary.get("zero1")),
+        "steadyTokensPerSecondRatio": (
+            zero1TokensPerSecond / ddpTokensPerSecond
+            if ddpTokensPerSecond > 0
+            else None
+        ),
+        "peakAllocatedSavingsBytes": savings("peakAllocatedBytes"),
+        "peakReservedSavingsBytes": savings("peakReservedBytes"),
+    }
+    comparison["passed"] = bool(
+        comparison["lossWithinTolerance"]
+        and comparison["zero1Active"]
+        and comparison["ddpIsDdp"]
+    )
+
+    result = {
+        "config": {
+            "worldSize": 8,
+            "maxSteps": max_steps,
+            "microBatchSize": micro_batch_size,
+            "gradAccumSteps": grad_accum_steps,
+            "lossTolerance": loss_tolerance,
+        },
+        "runs": runs,
+        "comparison": comparison,
+    }
+
+    outputPath = Path(f"{WEIGHTS_DIR}/zero1/benchmark.json")
+    outputPath.parent.mkdir(parents=True, exist_ok=True)
+    outputPath.write_text(json.dumps(result, indent=2) + "\n")
+    volume.commit()
+    return result
+
+
+MICRO_BATCHES = (1, 2, 4, 8, 16, 32, 64)
+ACCUM_CONFIGS = ((1, 8), (2, 4), (4, 2))
+
+
+def benchmarkSteps(micro_batch_size: int) -> int:
+    return 100 if micro_batch_size <= 8 else 50
+
+
+def runBenchmarkConfig(
+    nproc: int,
+    run_name: str,
+    max_steps: int,
+    micro_batch_size: int,
+    grad_accum_steps: int,
+):
+    try:
+        summary = launchTraining(
+            nproc,
+            run_name,
+            max_steps=max_steps,
+            epochs=1,
+            micro_batch_size=micro_batch_size,
+            grad_accum_steps=grad_accum_steps,
+            warmup_steps=10,
+            max_val_batches=1,
+            log_every=10,
+            val_every=100000,
+            save_every=100000,
+            resume="",
+            sample=False,
+            benchmark=True,
+        )
+        return json.loads(summary)
+    except Exception as error:
+        return {"error": repr(error)}
+
+
+@app.function(
+    image=image,
+    gpu="B200",
+    cpu=16,
+    memory=65536,
+    timeout=3600,
+    volumes={"/training": volume},
+    retries=0,
+)
+def sweep1():
+    results = {}
+    configs = [
+        (f"sweep1_b{micro_batch_size}", micro_batch_size, 1, benchmarkSteps(micro_batch_size))
+        for micro_batch_size in MICRO_BATCHES
+    ]
+    configs.append(("sweep1_b8_a8", 8, 8, 100))
+
+    for run_name, micro_batch_size, grad_accum_steps, max_steps in configs:
+        results[run_name] = runBenchmarkConfig(
+            1,
+            run_name,
+            max_steps,
+            micro_batch_size,
+            grad_accum_steps,
+        )
+
+    output_dir = Path(f"{WEIGHTS_DIR}/sweep")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_path = output_dir / "sweep1_summary.json"
+    output_path.write_text(json.dumps(results, indent=2) + "\n")
+    volume.commit()
+    return results
+
+
+@app.function(
+    image=image,
+    gpu="B200:8",
+    cpu=64,
+    memory=131072,
+    timeout=3600,
+    volumes={"/training": volume},
+    retries=0,
+)
+def sweep8():
+    output_dir = Path(f"{WEIGHTS_DIR}/sweep")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    results = {"micro": {}, "accum": {}, "allreduce": None, "prefix": None}
+
+    for micro_batch_size in MICRO_BATCHES:
+        run_name = f"sweep8_b{micro_batch_size}"
+        results["micro"][run_name] = runBenchmarkConfig(
+            8,
+            run_name,
+            benchmarkSteps(micro_batch_size),
+            micro_batch_size,
+            1,
+        )
+
+    for micro_batch_size, grad_accum_steps in ACCUM_CONFIGS:
+        run_name = f"sweep8_b{micro_batch_size}_a{grad_accum_steps}"
+        results["accum"][run_name] = runBenchmarkConfig(
+            8,
+            run_name,
+            50,
+            micro_batch_size,
+            grad_accum_steps,
+        )
+
+    allreduce_path = output_dir / "allreduce.json"
+    try:
+        subprocess.run(
+            [
+                "torchrun",
+                "--standalone",
+                "--nproc-per-node=8",
+                "allreduce_bench.py",
+                "--output",
+                str(allreduce_path),
+            ],
+            cwd=REMOTE_ROOT,
+            env=trainingEnvironment(),
+            check=True,
+        )
+        results["allreduce"] = json.loads(allreduce_path.read_text())
+    except Exception as error:
+        results["allreduce"] = {"error": repr(error)}
+    volume.commit()
+
+    # Run the prefix last so its loss lines are the newest entries in the
+    # app log; the sweep summaries live in the volume either way.
+    loss_log = f"{WEIGHTS_DIR}/prefix/loss_history.jsonl"
+    Path(loss_log).unlink(missing_ok=True)
+    try:
+        prefixSummary = launchTraining(
+            8,
+            "prefix",
+            max_steps=1000,
+            epochs=1,
+            micro_batch_size=8,
+            grad_accum_steps=1,
+            warmup_steps=2000,
+            max_val_batches=20,
+            log_every=50,
+            val_every=1000,
+            save_every=100000,
+            resume="",
+            sample=False,
+            benchmark=False,
+            schedule_total_steps=14108,
+            loss_log=loss_log,
+        )
+        results["prefix"] = json.loads(prefixSummary)
+    except Exception as error:
+        results["prefix"] = {"error": repr(error)}
+
+    output_path = output_dir / "sweep8_summary.json"
+    output_path.write_text(json.dumps(results, indent=2) + "\n")
+    volume.commit()
+    return results
+
+
+def saveLocalSummary(name: str, payload, subdir: str = "ddp"):
+    path = Path(__file__).resolve().parent / "profiler_logs" / subdir / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n")
+    print(f"Saved {path}")
 
 
 @app.local_entrypoint()
@@ -308,7 +798,63 @@ def main(
         print(train8.remote(run_name="smoke8", **trainingArgs))
     elif mode == "full":
         print(train8.remote(run_name="full", **trainingArgs))
+    elif mode == "zero1full":
+        print(train8.remote(run_name="full_zero1", zero1=True, **trainingArgs))
+    elif mode == "zero1parity":
+        result = zero1Parity.remote()
+        saveLocalSummary("zero1_parity.json", result, subdir="zero1")
+        print(json.dumps(result, indent=2))
+    elif mode == "zero1bench":
+        result = zero1Benchmark.remote()
+        saveLocalSummary("zero1_benchmark.json", result, subdir="zero1")
+        print(json.dumps(result, indent=2))
+    elif mode == "sweep1":
+        result = sweep1.remote()
+        saveLocalSummary("sweep1_summary.json", result)
+        print(json.dumps(result, indent=2))
+    elif mode == "sweep8":
+        result = sweep8.remote()
+        saveLocalSummary("sweep8_summary.json", result)
+        print(json.dumps(result, indent=2))
+    elif mode == "scale2":
+        summary = train2.remote(
+            run_name="scale2_b8",
+            max_steps=100,
+            epochs=1,
+            micro_batch_size=8,
+            grad_accum_steps=1,
+            warmup_steps=10,
+            max_val_batches=1,
+            log_every=25,
+            val_every=100000,
+            save_every=100000,
+            resume="",
+            sample=False,
+            benchmark=True,
+        )
+        saveLocalSummary("scale2.json", json.loads(summary))
+        print(summary)
+    elif mode == "scale4":
+        summary = train4.remote(
+            run_name="scale4_b8",
+            max_steps=100,
+            epochs=1,
+            micro_batch_size=8,
+            grad_accum_steps=1,
+            warmup_steps=10,
+            max_val_batches=1,
+            log_every=25,
+            val_every=100000,
+            save_every=100000,
+            resume="",
+            sample=False,
+            benchmark=True,
+        )
+        saveLocalSummary("scale4.json", json.loads(summary))
+        print(summary)
     else:
         raise ValueError(
-            "mode must be one of: prepare, ref1, smoke2, smoke8, full"
+            "mode must be one of: prepare, ref1, smoke2, smoke8, full, "
+            "zero1full, zero1parity, zero1bench, sweep1, sweep8, scale2, "
+            "scale4"
         )

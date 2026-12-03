@@ -33,11 +33,18 @@ from distributed import (
 )
 from model import buildGpt1, countParameters, estimateParameterCount
 from tokenizer import getTokenId, loadTokenizer
+from zero1 import Zero1Engine
 
 
 def log(message):
     if isMainProcess():
         print(message)
+
+
+def appendJsonLine(fileHandle, record):
+    if fileHandle is None:
+        return
+    fileHandle.write(json.dumps(record) + "\n")
 
 
 def setSeed(seed: int):
@@ -65,21 +72,32 @@ def setLearningRate(optimizer, learningRate: float):
         parameterGroup["lr"] = learningRate
 
 
-def saveCheckpoint(model, optimizer, config, epoch: int, globalStep: int):
+def saveCheckpoint(
+    model,
+    optimizer,
+    config,
+    epoch: int,
+    globalStep: int,
+    zero1State=None,
+):
     modelFilename = Path(getWeightsFilePath(config, globalStep))
     modelFilename.parent.mkdir(parents=True, exist_ok=True)
     temporaryFilename = Path(str(modelFilename) + ".tmp")
 
-    torch.save(
-        {
-            "epoch": epoch,
-            "globalStep": globalStep,
-            "modelStateDict": unwrapModel(model).state_dict(),
-            "optimizerStateDict": optimizer.state_dict(),
-            "config": config,
-        },
-        temporaryFilename,
-    )
+    checkpoint = {
+        "epoch": epoch,
+        "globalStep": globalStep,
+        "modelStateDict": unwrapModel(model).state_dict(),
+        "config": config,
+    }
+    if zero1State is not None:
+        checkpoint["zero1State"] = zero1State
+    elif isinstance(optimizer, Zero1Engine):
+        raise ValueError("ZeRO-1 checkpoints require a consolidated zero1State")
+    else:
+        checkpoint["optimizerStateDict"] = optimizer.state_dict()
+
+    torch.save(checkpoint, temporaryFilename)
     temporaryFilename.replace(modelFilename)
     log(f"Saved checkpoint {modelFilename}")
 
@@ -100,10 +118,48 @@ def loadCheckpoint(model, optimizer, config, device):
 
     modelFilename = resolveCheckpointPath(config, preload)
     log(f"Loading checkpoint {modelFilename}")
-    checkpoint = torch.load(modelFilename, map_location=device, weights_only=True)
+
+    isZero1 = isinstance(optimizer, Zero1Engine)
+    # ZeRO-1 loads optimizer state on CPU and copies only its shard to the
+    # device; DDP keeps the historical behavior.
+    loadLocation = "cpu" if isZero1 else device
+    checkpoint = torch.load(
+        modelFilename,
+        map_location=loadLocation,
+        weights_only=True,
+    )
 
     unwrapModel(model).load_state_dict(checkpoint["modelStateDict"])
-    optimizer.load_state_dict(checkpoint["optimizerStateDict"])
+
+    zero1State = checkpoint.get("zero1State")
+    optimizerState = checkpoint.get("optimizerStateDict")
+
+    if isZero1:
+        if zero1State is not None:
+            optimizer.loadStateDict(zero1State)
+            log(
+                "Loaded ZeRO-1 optimizer state: "
+                f"step {int(zero1State.get('step', 0)):,}, "
+                f"saved world size {zero1State.get('worldSize', '?')}, "
+                f"local shard {optimizer.shardNumel:,}"
+            )
+        elif optimizerState is not None:
+            log(
+                "Checkpoint has DDP optimizer state; "
+                "starting ZeRO-1 Adam moments fresh"
+            )
+        else:
+            log("Checkpoint has no optimizer state; starting Adam fresh")
+    else:
+        if optimizerState is not None:
+            optimizer.load_state_dict(optimizerState)
+        elif zero1State is not None:
+            log(
+                "Checkpoint has ZeRO-1 optimizer state; "
+                "starting DDP Adam moments fresh"
+            )
+        else:
+            log("Checkpoint has no optimizer state; starting Adam fresh")
 
     startEpoch = int(checkpoint["epoch"]) + 1
     globalStep = int(checkpoint["globalStep"])
@@ -210,26 +266,43 @@ def trainModel(config):
         f"{worldSize} data-parallel ranks)"
     )
 
-    if distributed:
-        ddpOptions = {}
-        if device.type == "cuda":
-            ddpOptions = {
-                "device_ids": [device.index],
-                "output_device": device.index,
-            }
-        model = DDP(
+    zero1Engine = None
+    if config.get("zero1", False):
+        zero1Engine = Zero1Engine(
             model,
-            gradient_as_bucket_view=True,
-            **ddpOptions,
+            lr=config["lr"],
+            betas=(config["beta1"], config["beta2"]),
+            eps=config["eps"],
+            weightDecay=config["weightDecay"],
+            distributed=distributed,
         )
+        optimizer = zero1Engine
+        log(
+            "ZeRO-1 enabled: optimizer state sharded across "
+            f"{zero1Engine.worldSize} rank(s), "
+            f"{zero1Engine.shardNumel:,} parameters per shard"
+        )
+    else:
+        if distributed:
+            ddpOptions = {}
+            if device.type == "cuda":
+                ddpOptions = {
+                    "device_ids": [device.index],
+                    "output_device": device.index,
+                }
+            model = DDP(
+                model,
+                gradient_as_bucket_view=True,
+                **ddpOptions,
+            )
 
-    optimizer = Adam(
-        model.parameters(),
-        lr=config["lr"],
-        betas=(config["beta1"], config["beta2"]),
-        eps=config["eps"],
-        weight_decay=config["weightDecay"],
-    )
+        optimizer = Adam(
+            model.parameters(),
+            lr=config["lr"],
+            betas=(config["beta1"], config["beta2"]),
+            eps=config["eps"],
+            weight_decay=config["weightDecay"],
+        )
 
     startEpoch, globalStep = loadCheckpoint(model, optimizer, config, device)
 
@@ -262,7 +335,16 @@ def trainModel(config):
         return
 
     totalSteps = max(globalStep + 1, totalSteps)
+    scheduleTotalSteps = config.get("scheduleTotalSteps") or totalSteps
     log(f"Planned optimizer steps: {totalSteps:,}")
+    if scheduleTotalSteps != totalSteps:
+        log(f"LR schedule total steps: {scheduleTotalSteps:,}")
+
+    lossLogHandle = None
+    if config.get("lossLog") and mainProcess:
+        lossLogPath = Path(config["lossLog"])
+        lossLogPath.parent.mkdir(parents=True, exist_ok=True)
+        lossLogHandle = lossLogPath.open("a", buffering=1)
 
     bestValidationLoss = float("inf")
     finalValidationLoss = None
@@ -295,10 +377,13 @@ def trainModel(config):
 
         for _ in progressIterator:
             stepStartTime = time.perf_counter()
-            learningRate = getLearningRate(globalStep, config, totalSteps)
+            learningRate = getLearningRate(globalStep, config, scheduleTotalSteps)
             setLearningRate(optimizer, learningRate)
 
-            optimizer.zero_grad(set_to_none=True)
+            if zero1Engine is not None:
+                zero1Engine.zeroGrad()
+            else:
+                optimizer.zero_grad(set_to_none=True)
             accumulatedLoss = 0.0
 
             for microStep in range(config["gradAccumSteps"]):
@@ -315,7 +400,11 @@ def trainModel(config):
 
                 syncContext = (
                     model.no_sync()
-                    if distributed and microStep < config["gradAccumSteps"] - 1
+                    if (
+                        distributed
+                        and zero1Engine is None
+                        and microStep < config["gradAccumSteps"] - 1
+                    )
                     else nullcontext()
                 )
                 with syncContext:
@@ -323,8 +412,16 @@ def trainModel(config):
                     (loss / config["gradAccumSteps"]).backward()
                 accumulatedLoss += loss.item()
 
-            gradientNorm = clip_grad_norm_(model.parameters(), config["gradClip"])
-            optimizer.step()
+            if zero1Engine is not None:
+                zero1Engine.reduceScatterGradients()
+                gradientNorm = zero1Engine.clipGradNorm(config["gradClip"])
+                zero1Engine.step()
+            else:
+                gradientNorm = clip_grad_norm_(
+                    model.parameters(),
+                    config["gradClip"],
+                )
+                optimizer.step()
             stepDurations.append(time.perf_counter() - stepStartTime)
             globalStep += 1
 
@@ -344,6 +441,15 @@ def trainModel(config):
                     f"step {globalStep:7d} | loss {averageLoss:.4f} | "
                     f"lr {learningRate:.2e} | grad norm {gradientNorm.item():.3f}"
                 )
+                appendJsonLine(
+                    lossLogHandle,
+                    {
+                        "step": globalStep,
+                        "loss": averageLoss,
+                        "lr": learningRate,
+                        "gradNorm": gradientNorm.item(),
+                    },
+                )
 
             if globalStep % config["valEvery"] == 0:
                 barrier()
@@ -360,6 +466,14 @@ def trainModel(config):
                     log(
                         f"step {globalStep:7d} | val loss {validationLoss:.4f} | "
                         f"val perplexity {validationPerplexity:.2f}"
+                    )
+                    appendJsonLine(
+                        lossLogHandle,
+                        {
+                            "step": globalStep,
+                            "valLoss": validationLoss,
+                            "valPerplexity": validationPerplexity,
+                        },
                     )
                 lastValidatedStep = globalStep
                 barrier()
@@ -380,10 +494,25 @@ def trainModel(config):
                 lastSampledStep = globalStep
                 barrier()
 
-            if globalStep % config["saveEvery"] == 0:
+            if (
+                not config.get("benchmark", False)
+                and globalStep % config["saveEvery"] == 0
+            ):
                 barrier()
+                zero1State = (
+                    zero1Engine.consolidatedStateDict()
+                    if zero1Engine is not None
+                    else None
+                )
                 if mainProcess:
-                    saveCheckpoint(model, optimizer, config, epoch, globalStep)
+                    saveCheckpoint(
+                        model,
+                        optimizer,
+                        config,
+                        epoch,
+                        globalStep,
+                        zero1State=zero1State,
+                    )
                     pruneCheckpoints(config)
                 lastSavedStep = globalStep
                 barrier()
@@ -396,49 +525,78 @@ def trainModel(config):
             progress.close()
         model.eval()
 
-        if lastValidatedStep != globalStep:
-            barrier()
-            if mainProcess:
-                validationLoss, validationPerplexity = runValidation(
-                    unwrapModel(model),
-                    valDataloader,
-                    device,
-                    config.get("maxValBatches"),
-                )
-                bestValidationLoss = min(bestValidationLoss, validationLoss)
-                finalValidationLoss = validationLoss
-                finalValidationPerplexity = validationPerplexity
-                log(
-                    f"epoch {epoch:02d} | val loss {validationLoss:.4f} | "
-                    f"val perplexity {validationPerplexity:.2f}"
-                )
-            lastValidatedStep = globalStep
-            barrier()
+        if not config.get("benchmark", False):
+            if lastValidatedStep != globalStep:
+                barrier()
+                if mainProcess:
+                    validationLoss, validationPerplexity = runValidation(
+                        unwrapModel(model),
+                        valDataloader,
+                        device,
+                        config.get("maxValBatches"),
+                    )
+                    bestValidationLoss = min(bestValidationLoss, validationLoss)
+                    finalValidationLoss = validationLoss
+                    finalValidationPerplexity = validationPerplexity
+                    log(
+                        f"epoch {epoch:02d} | val loss {validationLoss:.4f} | "
+                        f"val perplexity {validationPerplexity:.2f}"
+                    )
+                    appendJsonLine(
+                        lossLogHandle,
+                        {
+                            "step": globalStep,
+                            "valLoss": validationLoss,
+                            "valPerplexity": validationPerplexity,
+                        },
+                    )
+                lastValidatedStep = globalStep
+                barrier()
 
-        if config.get("sampleDuringTraining", True) and lastSampledStep != globalStep:
-            barrier()
-            if mainProcess:
-                sampleText = generateSample(
-                    unwrapModel(model),
-                    tokenizer,
-                    device,
-                    config["samplePrompt"],
-                    config,
-                )
-                log(f"sample: {sampleText}")
-            lastSampledStep = globalStep
-            barrier()
+            if config.get("sampleDuringTraining", True) and (
+                lastSampledStep != globalStep
+            ):
+                barrier()
+                if mainProcess:
+                    sampleText = generateSample(
+                        unwrapModel(model),
+                        tokenizer,
+                        device,
+                        config["samplePrompt"],
+                        config,
+                    )
+                    log(f"sample: {sampleText}")
+                lastSampledStep = globalStep
+                barrier()
 
-        if lastSavedStep != globalStep:
-            barrier()
-            if mainProcess:
-                saveCheckpoint(model, optimizer, config, epoch, globalStep)
-                pruneCheckpoints(config)
-            lastSavedStep = globalStep
-            barrier()
+            if (
+                not config.get("benchmark", False)
+                and lastSavedStep != globalStep
+            ):
+                barrier()
+                zero1State = (
+                    zero1Engine.consolidatedStateDict()
+                    if zero1Engine is not None
+                    else None
+                )
+                if mainProcess:
+                    saveCheckpoint(
+                        model,
+                        optimizer,
+                        config,
+                        epoch,
+                        globalStep,
+                        zero1State=zero1State,
+                    )
+                    pruneCheckpoints(config)
+                lastSavedStep = globalStep
+                barrier()
 
         if stopTraining or globalStep >= totalSteps:
             break
+
+    if lossLogHandle is not None:
+        lossLogHandle.close()
 
     elapsedSeconds = time.perf_counter() - trainingStartTime
     stepsCompleted = globalStep - trainingStartStep
@@ -486,11 +644,17 @@ def trainModel(config):
     if mainProcess:
         summary = {
             "worldSize": worldSize,
+            "parameters": actualParameters,
             "device": str(device),
             "microBatchSize": config["microBatchSize"],
             "gradAccumSteps": config["gradAccumSteps"],
             "effectiveBatchSize": effectiveBatchSize,
+            "tokensPerStep": effectiveBatchSize * config["contextLen"],
             "contextLen": config["contextLen"],
+            "warmupSteps": config["warmupSteps"],
+            "maxSteps": config.get("maxSteps"),
+            "scheduleTotalSteps": scheduleTotalSteps,
+            "benchmark": bool(config.get("benchmark", False)),
             "globalStep": globalStep,
             "stepsCompleted": stepsCompleted,
             "tokensCompleted": tokensCompleted,
@@ -508,6 +672,10 @@ def trainModel(config):
             "peakAllocatedBytes": peakAllocatedBytes,
             "peakReservedBytes": peakReservedBytes,
             "checkpointing": config.get("useActivationCheckpointing", False),
+            "zero1": zero1Engine is not None,
+            "optimizerShardNumel": (
+                zero1Engine.shardNumel if zero1Engine is not None else None
+            ),
         }
         summaryPath = Path(config["weightsDir"]) / "run_summary.json"
         summaryPath.parent.mkdir(parents=True, exist_ok=True)
@@ -536,6 +704,10 @@ def parseArgs():
     parser.add_argument("--log-every", type=int, default=None)
     parser.add_argument("--val-every", type=int, default=None)
     parser.add_argument("--save-every", type=int, default=None)
+    parser.add_argument("--schedule-total-steps", type=int, default=None)
+    parser.add_argument("--loss-log", default=None)
+    parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--zero1", action="store_true")
     parser.add_argument("--device", default=None)
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--weights-dir", default=None)
@@ -572,8 +744,14 @@ def parseArgs():
         config["saveEvery"] = args.save_every
     if args.resume is not None:
         config["preload"] = args.resume
+    if args.schedule_total_steps is not None:
+        config["scheduleTotalSteps"] = args.schedule_total_steps
+    if args.loss_log is not None:
+        config["lossLog"] = args.loss_log
 
     config["device"] = args.device
+    config["benchmark"] = args.benchmark
+    config["zero1"] = args.zero1
     config["sampleDuringTraining"] = not args.no_sample
 
     validateConfig(config)
