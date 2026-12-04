@@ -138,6 +138,10 @@ def validateConfig(config):
             raise ValueError(f"{intervalKey} must be positive")
     if config["warmupSteps"] < 0:
         raise ValueError("warmupSteps must be non-negative")
+    if config.get("zero1", False) and config.get("zero2", False):
+        raise ValueError("zero1 and zero2 are mutually exclusive")
+    if config.get("zero2BucketBytes", 1) <= 0:
+        raise ValueError("zero2BucketBytes must be positive")
 
 
 def getConfig(preset="run", dataDir=None, weightsDir=None):
@@ -147,6 +151,8 @@ def getConfig(preset="run", dataDir=None, weightsDir=None):
     config = dict(PRESETS[preset])
     config["preset"] = preset
     config.setdefault("zero1", False)
+    config.setdefault("zero2", False)
+    config.setdefault("zero2BucketBytes", 32 * 1024 * 1024)
 
     if dataDir is None:
         # paper and run use the same tokenizer/token files. Keep the tiny

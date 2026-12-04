@@ -1,4 +1,4 @@
-"""Prepare TinyStories and run GPT-1 DDP or ZeRO-1 training on Modal."""
+"""Prepare TinyStories and run GPT-1 DDP, ZeRO-1, or ZeRO-2 training on Modal."""
 
 import json
 import math
@@ -30,9 +30,14 @@ image = (
     .add_local_file(str(SUPPORT_DIR / "tokenizer.py"), remote_path=f"{REMOTE_ROOT}/tokenizer.py")
     .add_local_file(str(SUPPORT_DIR / "train.py"), remote_path=f"{REMOTE_ROOT}/train.py")
     .add_local_file(str(SUPPORT_DIR / "zero1.py"), remote_path=f"{REMOTE_ROOT}/zero1.py")
+    .add_local_file(str(SUPPORT_DIR / "zero2.py"), remote_path=f"{REMOTE_ROOT}/zero2.py")
     .add_local_file(
         str(SUPPORT_DIR / "zero1_parity.py"),
         remote_path=f"{REMOTE_ROOT}/zero1_parity.py",
+    )
+    .add_local_file(
+        str(SUPPORT_DIR / "zero2_parity.py"),
+        remote_path=f"{REMOTE_ROOT}/zero2_parity.py",
     )
     .add_local_file(
         str(SUPPORT_DIR / "distributed.py"),
@@ -84,6 +89,7 @@ def launchTraining(
     schedule_total_steps: int = 0,
     loss_log: str = "",
     zero1: bool = False,
+    zero2: bool = False,
 ):
     run_weights_dir = f"{WEIGHTS_DIR}/{run_name}"
     command = [
@@ -122,6 +128,8 @@ def launchTraining(
         command.append("--benchmark")
     if zero1:
         command.append("--zero1")
+    if zero2:
+        command.append("--zero2")
     if schedule_total_steps > 0:
         command.extend(["--schedule-total-steps", str(schedule_total_steps)])
     if loss_log:
@@ -202,6 +210,7 @@ def train1(
     schedule_total_steps: int = 0,
     loss_log: str = "",
     zero1: bool = False,
+    zero2: bool = False,
 ):
     return launchTraining(
         1,
@@ -221,6 +230,7 @@ def train1(
         schedule_total_steps,
         loss_log,
         zero1=zero1,
+        zero2=zero2,
     )
 
 
@@ -250,6 +260,7 @@ def train2(
     schedule_total_steps: int = 0,
     loss_log: str = "",
     zero1: bool = False,
+    zero2: bool = False,
 ):
     return launchTraining(
         2,
@@ -269,6 +280,7 @@ def train2(
         schedule_total_steps,
         loss_log,
         zero1=zero1,
+        zero2=zero2,
     )
 
 
@@ -298,6 +310,7 @@ def train4(
     schedule_total_steps: int = 0,
     loss_log: str = "",
     zero1: bool = False,
+    zero2: bool = False,
 ):
     return launchTraining(
         4,
@@ -317,6 +330,7 @@ def train4(
         schedule_total_steps,
         loss_log,
         zero1=zero1,
+        zero2=zero2,
     )
 
 
@@ -346,6 +360,7 @@ def train8(
     schedule_total_steps: int = 0,
     loss_log: str = "",
     zero1: bool = False,
+    zero2: bool = False,
 ):
     return launchTraining(
         8,
@@ -365,6 +380,7 @@ def train8(
         schedule_total_steps,
         loss_log,
         zero1=zero1,
+        zero2=zero2,
     )
 
 
@@ -462,13 +478,72 @@ def zero1Parity(
     return result
 
 
-def runZero1BenchmarkRun(
+@app.function(
+    image=image,
+    gpu="B200:2",
+    cpu=32,
+    memory=65536,
+    timeout=1800,
+    volumes={"/training": volume},
+    retries=0,
+)
+def zero2Parity(
+    steps: int = 5,
+    micro_batch_size: int = 2,
+    seq_len: int = 64,
+    tolerance: float = 1e-4,
+    bucket_bytes: int = 1024 * 1024,
+):
+    """Run the DDP / ZeRO-1 / ZeRO-2 parity check with NCCL on two B200s."""
+    outputPath = Path(f"{WEIGHTS_DIR}/zero2/parity.json")
+    outputPath.parent.mkdir(parents=True, exist_ok=True)
+    outputPath.unlink(missing_ok=True)
+
+    command = [
+        "torchrun",
+        "--standalone",
+        "--nproc-per-node=2",
+        "zero2_parity.py",
+        "--preset",
+        "smoke",
+        "--steps",
+        str(steps),
+        "--micro-batch-size",
+        str(micro_batch_size),
+        "--seq-len",
+        str(seq_len),
+        "--device",
+        "cuda",
+        "--output",
+        str(outputPath),
+        "--tolerance",
+        str(tolerance),
+        "--bucket-bytes",
+        str(bucket_bytes),
+    ]
+    completed = subprocess.run(
+        command,
+        cwd=REMOTE_ROOT,
+        env=trainingEnvironment(),
+    )
+    volume.commit()
+
+    if outputPath.exists():
+        result = json.loads(outputPath.read_text())
+    else:
+        result = {"error": "Parity output was not written"}
+    result["returnCode"] = completed.returncode
+    return result
+
+
+def runEngineBenchmarkRun(
     nproc: int,
     run_name: str,
     max_steps: int,
     micro_batch_size: int,
     grad_accum_steps: int,
-    zero1: bool,
+    zero1: bool = False,
+    zero2: bool = False,
 ):
     run_weights_dir = Path(WEIGHTS_DIR) / run_name
     run_weights_dir.mkdir(parents=True, exist_ok=True)
@@ -492,6 +567,7 @@ def runZero1BenchmarkRun(
         benchmark=True,
         loss_log=str(loss_log),
         zero1=zero1,
+        zero2=zero2,
     )
     return json.loads(summary_text), readLossHistory(loss_log)
 
@@ -514,13 +590,13 @@ def zero1Benchmark(
     """Compare DDP and ZeRO-1 on the same 8-GPU workload."""
     runs = {}
     for mode, use_zero1 in (("ddp", False), ("zero1", True)):
-        summary, lossHistory = runZero1BenchmarkRun(
+        summary, lossHistory = runEngineBenchmarkRun(
             8,
             f"zero1_bench_{mode}",
             max_steps,
             micro_batch_size,
             grad_accum_steps,
-            use_zero1,
+            zero1=use_zero1,
         )
         runs[mode] = {
             "summary": summary,
@@ -592,6 +668,165 @@ def zero1Benchmark(
     }
 
     outputPath = Path(f"{WEIGHTS_DIR}/zero1/benchmark.json")
+    outputPath.parent.mkdir(parents=True, exist_ok=True)
+    outputPath.write_text(json.dumps(result, indent=2) + "\n")
+    volume.commit()
+    return result
+
+
+@app.function(
+    image=image,
+    gpu="B200:8",
+    cpu=64,
+    memory=131072,
+    timeout=3600,
+    volumes={"/training": volume},
+    retries=0,
+)
+def zero2Benchmark(
+    max_steps: int = 20,
+    micro_batch_size: int = 8,
+    grad_accum_steps: int = 1,
+    loss_tolerance: float = 1e-2,
+):
+    """Compare DDP, ZeRO-1, and ZeRO-2 on the same 8-GPU workload."""
+    runs = {}
+    for mode, use_zero1, use_zero2 in (
+        ("ddp", False, False),
+        ("zero1", True, False),
+        ("zero2", False, True),
+    ):
+        summary, lossHistory = runEngineBenchmarkRun(
+            8,
+            f"zero2_bench_{mode}",
+            max_steps,
+            micro_batch_size,
+            grad_accum_steps,
+            zero1=use_zero1,
+            zero2=use_zero2,
+        )
+        runs[mode] = {
+            "summary": summary,
+            "lossHistory": lossHistory,
+        }
+
+    ddpSummary = runs["ddp"]["summary"]
+    zero1Summary = runs["zero1"]["summary"]
+    zero2Summary = runs["zero2"]["summary"]
+
+    lossComparisons = {
+        "zero1VsDdp": compareLossHistories(
+            runs["ddp"]["lossHistory"],
+            runs["zero1"]["lossHistory"],
+        ),
+        "zero2VsDdp": compareLossHistories(
+            runs["ddp"]["lossHistory"],
+            runs["zero2"]["lossHistory"],
+        ),
+        "zero2VsZero1": compareLossHistories(
+            runs["zero1"]["lossHistory"],
+            runs["zero2"]["lossHistory"],
+        ),
+    }
+
+    def savings(referenceSummary, field):
+        referenceValue = referenceSummary.get(field)
+        zero2Value = zero2Summary.get(field)
+        if referenceValue is None or zero2Value is None:
+            return None
+        return referenceValue - zero2Value
+
+    def ratio(referenceSummary, field):
+        referenceValue = referenceSummary.get(field) or 0.0
+        zero2Value = zero2Summary.get(field) or 0.0
+        if referenceValue <= 0:
+            return None
+        return zero2Value / referenceValue
+
+    parameters = ddpSummary.get("parameters")
+    zero2ShardNumel = zero2Summary.get("optimizerShardNumel")
+    zero2BucketNumel = zero2Summary.get("zero2BucketNumel") or []
+    zero2PaddedNumel = sum(zero2BucketNumel) if zero2BucketNumel else None
+    expectedZero2ShardNumel = (
+        zero2PaddedNumel // 8 if zero2PaddedNumel is not None else None
+    )
+    lossWithinTolerance = all(
+        comparison.get("maxRelativeDifference") is not None
+        and comparison["maxRelativeDifference"] <= loss_tolerance
+        for comparison in lossComparisons.values()
+    )
+
+    comparison = {
+        "parameters": parameters,
+        "loss": lossComparisons,
+        "lossWithinTolerance": lossWithinTolerance,
+        "ddpIsDdp": (
+            not bool(ddpSummary.get("zero1"))
+            and not bool(ddpSummary.get("zero2"))
+        ),
+        "zero1Active": bool(zero1Summary.get("zero1")),
+        "zero2Active": bool(zero2Summary.get("zero2")),
+        "zero2BucketNumel": zero2BucketNumel,
+        "zero2BucketCount": len(zero2BucketNumel),
+        "zero2PaddedNumel": zero2PaddedNumel,
+        "zero2PaddingOverheadNumel": (
+            zero2PaddedNumel - parameters
+            if zero2PaddedNumel is not None and parameters is not None
+            else None
+        ),
+        "zero2ShardNumel": zero2ShardNumel,
+        "expectedZero2ShardNumel": expectedZero2ShardNumel,
+        "zero2ShardMatchesExpected": (
+            zero2ShardNumel is not None
+            and expectedZero2ShardNumel is not None
+            and zero2ShardNumel == expectedZero2ShardNumel
+        ),
+        "peakAllocatedSavingsVsDdpBytes": savings(
+            ddpSummary, "peakAllocatedBytes"
+        ),
+        "peakAllocatedSavingsVsZero1Bytes": savings(
+            zero1Summary, "peakAllocatedBytes"
+        ),
+        "peakReservedSavingsVsDdpBytes": savings(
+            ddpSummary, "peakReservedBytes"
+        ),
+        "peakReservedSavingsVsZero1Bytes": savings(
+            zero1Summary, "peakReservedBytes"
+        ),
+        "zero2TokensPerSecondRatioVsDdp": ratio(
+            ddpSummary, "steadyTokensPerSecond"
+        ),
+        "zero2TokensPerSecondRatioVsZero1": ratio(
+            zero1Summary, "steadyTokensPerSecond"
+        ),
+        "zero2StepTimeRatioVsDdp": ratio(
+            ddpSummary, "steadyMeanStepMs"
+        ),
+        "zero2StepTimeRatioVsZero1": ratio(
+            zero1Summary, "steadyMeanStepMs"
+        ),
+    }
+    comparison["passed"] = bool(
+        comparison["lossWithinTolerance"]
+        and comparison["zero1Active"]
+        and comparison["zero2Active"]
+        and comparison["ddpIsDdp"]
+        and comparison["zero2ShardMatchesExpected"]
+    )
+
+    result = {
+        "config": {
+            "worldSize": 8,
+            "maxSteps": max_steps,
+            "microBatchSize": micro_batch_size,
+            "gradAccumSteps": grad_accum_steps,
+            "lossTolerance": loss_tolerance,
+        },
+        "runs": runs,
+        "comparison": comparison,
+    }
+
+    outputPath = Path(f"{WEIGHTS_DIR}/zero2/benchmark.json")
     outputPath.parent.mkdir(parents=True, exist_ok=True)
     outputPath.write_text(json.dumps(result, indent=2) + "\n")
     volume.commit()
@@ -806,13 +1041,23 @@ def main(
         print(train8.remote(run_name="full", **trainingArgs))
     elif mode == "zero1full":
         print(train8.remote(run_name="full_zero1", zero1=True, **trainingArgs))
+    elif mode == "zero2full":
+        print(train8.remote(run_name="full_zero2", zero2=True, **trainingArgs))
     elif mode == "zero1parity":
         result = zero1Parity.remote()
         saveLocalSummary("zero1_parity.json", result, subdir="zero1")
         print(json.dumps(result, indent=2))
+    elif mode == "zero2parity":
+        result = zero2Parity.remote()
+        saveLocalSummary("zero2_parity.json", result, subdir="zero2")
+        print(json.dumps(result, indent=2))
     elif mode == "zero1bench":
         result = zero1Benchmark.remote()
         saveLocalSummary("zero1_benchmark.json", result, subdir="zero1")
+        print(json.dumps(result, indent=2))
+    elif mode == "zero2bench":
+        result = zero2Benchmark.remote()
+        saveLocalSummary("zero2_benchmark.json", result, subdir="zero2")
         print(json.dumps(result, indent=2))
     elif mode == "sweep1":
         result = sweep1.remote()
@@ -861,6 +1106,6 @@ def main(
     else:
         raise ValueError(
             "mode must be one of: prepare, ref1, smoke2, smoke8, full, "
-            "zero1full, zero1parity, zero1bench, sweep1, sweep8, scale2, "
-            "scale4"
+            "zero1full, zero2full, zero1parity, zero2parity, zero1bench, "
+            "zero2bench, sweep1, sweep8, scale2, scale4"
         )

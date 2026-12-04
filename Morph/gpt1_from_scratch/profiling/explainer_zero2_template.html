@@ -1,0 +1,748 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZeRO-2: sharding gradients as they are born</title>
+<style>
+  :root {
+    --ink: #111827;
+    --muted: #5b6472;
+    --soft: #8a93a3;
+    --line: #e3e7ee;
+    --bg: #f6f8fb;
+    --card: #ffffff;
+    --blue: #3b6fe0;
+    --orange: #e4572e;
+    --teal: #2a9d8f;
+    --purple: #8b5cf6;
+    --amber: #f2b134;
+    --dark: #0b1220;
+    --radius: 16px;
+    --shadow: 0 10px 30px rgba(17, 24, 39, 0.06);
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 16px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--blue); }
+  code, .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.92em;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 0 28px; }
+
+  .hero {
+    position: relative;
+    overflow: hidden;
+    color: #eef2ff;
+    background:
+      radial-gradient(900px 420px at 82% -10%, rgba(228, 87, 46, 0.34), transparent 60%),
+      radial-gradient(700px 380px at 12% 0%, rgba(59, 111, 224, 0.38), transparent 62%),
+      linear-gradient(155deg, #0b1220 0%, #111d35 58%, #0b1220 100%);
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+  }
+  .hero::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(rgba(255,255,255,0.035) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,0.035) 1px, transparent 1px);
+    background-size: 44px 44px;
+    mask-image: linear-gradient(to bottom, rgba(0,0,0,0.8), transparent 92%);
+    pointer-events: none;
+  }
+  .hero .wrap { position: relative; z-index: 1; padding-top: 72px; padding-bottom: 64px; }
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.16em;
+    font-size: 12px;
+    font-weight: 700;
+    color: #a9b8d6;
+  }
+  .eyebrow::before {
+    content: "";
+    width: 26px;
+    height: 2px;
+    background: var(--orange);
+    display: inline-block;
+  }
+  h1 {
+    margin: 18px 0 16px;
+    max-width: 980px;
+    font-size: clamp(38px, 5.4vw, 66px);
+    line-height: 1.03;
+    letter-spacing: -0.035em;
+    font-weight: 780;
+  }
+  h1 .accent { color: #ffb08f; }
+  .hero p.lede {
+    max-width: 860px;
+    margin: 0;
+    font-size: 19px;
+    line-height: 1.65;
+    color: #c5d0e4;
+  }
+  .chips { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 28px; }
+  .chip {
+    border: 1px solid rgba(255,255,255,0.16);
+    background: rgba(255,255,255,0.055);
+    color: #dbe4f5;
+    padding: 7px 12px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+  }
+  .hero-meta {
+    margin-top: 30px;
+    font-size: 12px;
+    color: #8796b2;
+    letter-spacing: 0.03em;
+  }
+
+  main { padding: 18px 0 80px; }
+  section { padding: 54px 0 10px; }
+  .kicker {
+    color: var(--orange);
+    font-size: 12px;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.14em;
+    margin-bottom: 8px;
+  }
+  h2 {
+    margin: 0 0 12px;
+    font-size: clamp(27px, 3.2vw, 38px);
+    line-height: 1.15;
+    letter-spacing: -0.025em;
+    font-weight: 760;
+  }
+  h3 { margin: 0 0 8px; font-size: 18px; letter-spacing: -0.01em; }
+  .section-intro { max-width: 860px; color: var(--muted); font-size: 16.5px; margin: 0 0 24px; }
+  .section-intro strong { color: var(--ink); }
+
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+    margin: 22px 0 8px;
+  }
+  .stat {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 18px 18px 16px;
+    box-shadow: var(--shadow);
+    min-height: 122px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .stat-label {
+    color: var(--soft);
+    text-transform: uppercase;
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.11em;
+  }
+  .stat-value {
+    font-size: 30px;
+    line-height: 1.1;
+    font-weight: 780;
+    letter-spacing: -0.035em;
+    margin-top: 7px;
+  }
+  .stat-note { color: var(--muted); font-size: 12.5px; line-height: 1.35; margin-top: 7px; }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    padding: 22px;
+  }
+  .card + .card { margin-top: 16px; }
+  .chart-card { margin-top: 16px; }
+  .chart-card .chart { margin-top: 6px; }
+  .chart { width: 100%; min-height: 180px; }
+  .chart .plotly-graph-div { width: 100% !important; }
+  .chart-caption { color: var(--soft); font-size: 12.5px; margin: 4px 0 0; }
+
+  .two-col {
+    display: grid;
+    grid-template-columns: minmax(0, 1.18fr) minmax(0, 0.82fr);
+    gap: 16px;
+    align-items: start;
+  }
+  .two-col.reverse { grid-template-columns: minmax(0, 0.82fr) minmax(0, 1.18fr); }
+  .prose p { margin: 0 0 12px; color: var(--muted); font-size: 15px; }
+  .prose p:last-child { margin-bottom: 0; }
+  .prose strong { color: var(--ink); }
+  .prose ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 14.5px; }
+  .prose li { margin-bottom: 7px; }
+  .prose li::marker { color: var(--orange); }
+
+  .findings {
+    margin: 16px 0 0;
+    padding: 18px 22px 18px 40px;
+    background: #fffdf7;
+    border: 1px solid #f3e6c8;
+    border-radius: var(--radius);
+    color: #4a4131;
+    font-size: 14.5px;
+  }
+  .findings li { margin: 7px 0; }
+  .findings li::marker { color: var(--amber); }
+
+  .equation {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 14px;
+    margin: 18px 0 20px;
+    padding: 16px 18px;
+    background: #0f172a;
+    color: #e2e8f0;
+    border-radius: 14px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 14px;
+    line-height: 1.6;
+  }
+  .equation .op { color: #7dd3fc; }
+  .equation .res { color: #fbbf24; font-weight: 700; }
+  .equation .dim { color: #94a3b8; }
+
+  .mem-map { display: grid; gap: 14px; margin-top: 18px; }
+  .mem-row { display: grid; grid-template-columns: 126px 1fr; gap: 12px; align-items: center; }
+  .mem-label { font-size: 11.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.08em; color: var(--soft); }
+  .mem-label small { display: block; text-transform: none; letter-spacing: 0; font-weight: 600; color: var(--soft); margin-top: 2px; }
+  .mem-bar {
+    display: flex;
+    height: 58px;
+    border-radius: 10px;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    background: #fff;
+  }
+  .mem-seg {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    padding: 0 12px;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #1f2937;
+    border-right: 1px solid rgba(255,255,255,0.65);
+    white-space: nowrap;
+  }
+  .mem-seg small { font-weight: 600; color: #4b5563; font-size: 10.5px; }
+  .seg-param { background: #dbe7ff; }
+  .seg-grad { background: #b9ccff; }
+  .seg-adam { background: #ffe0d5; }
+  .mem-shards { display: flex; flex: 1; gap: 2px; padding: 3px; background: #fff7f3; }
+  .mem-shards.grads { background: #f3f7ff; }
+  .mem-shard {
+    flex: 1;
+    border-radius: 4px;
+    background: #fde6dd;
+    border: 1px solid #f7cdbd;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 9.5px;
+    font-family: ui-monospace, monospace;
+    color: #9a4b2e;
+  }
+  .mem-shards.grads .mem-shard { background: #e3ecff; border-color: #c8d8f8; color: #38558c; }
+  .mem-shard.owned { background: var(--orange); color: #fff; border-color: #c94622; font-weight: 800; }
+  .mem-shards.grads .mem-shard.owned { background: var(--blue); color: #fff; border-color: #2b57b8; }
+  .mem-caption { color: var(--soft); font-size: 12px; margin-top: 8px; }
+
+  .zero-pipeline {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 8px;
+    margin: 20px 0 10px;
+  }
+  .zero-pipeline.eight { grid-template-columns: repeat(8, minmax(0, 1fr)); }
+  .zstage {
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 11px 10px;
+    min-height: 122px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .zstage .tag { font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--soft); font-weight: 800; }
+  .zstage b { font-size: 13px; line-height: 1.25; }
+  .zstage small { color: var(--muted); font-size: 10.8px; line-height: 1.35; }
+  .zstage.comm { background: #fff7f3; border-color: #ffd4c5; }
+  .zstage.opt { background: #effbf8; border-color: #b6e3d9; }
+  .zstage.scratch { background: #f7f3ff; border-color: #e2d5ff; }
+
+  .bucket-strip {
+    display: flex;
+    height: 58px;
+    margin-top: 10px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+    background: #fff;
+  }
+  .bucket {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-right: 1px solid rgba(255,255,255,0.75);
+    background: #dbe7ff;
+    color: #33415c;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .bucket:nth-child(even) { background: #c9d9ff; }
+  .bucket.embedding { background: #ffe0d5; color: #8a3a20; font-weight: 800; }
+  .bucket-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 18px;
+    margin: 10px 0 2px;
+    color: var(--soft);
+    font-size: 11.5px;
+  }
+  .bucket-legend .swatch {
+    display: inline-block;
+    width: 11px;
+    height: 11px;
+    border-radius: 3px;
+    margin-right: 6px;
+    vertical-align: -1px;
+  }
+  .swatch.small { background: #c9d9ff; border: 1px solid #b3c7f2; }
+  .swatch.big { background: #ffe0d5; border: 1px solid #f7cdbd; }
+
+  .checkpoint-flow { display: flex; flex-wrap: wrap; align-items: stretch; gap: 10px; margin: 16px 0; }
+  .cf-box {
+    flex: 1 1 150px;
+    background: #f8fafc;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+  .cf-box b { display: block; font-size: 13px; }
+  .cf-box span { font-size: 11.5px; color: var(--muted); }
+  .cf-box.accent { background: #fff7f3; border-color: #ffd4c5; }
+  .cf-box.strong { background: #0f172a; border-color: #0f172a; color: #e2e8f0; }
+  .cf-box.strong span { color: #94a3b8; }
+  .cf-arrow { align-self: center; color: var(--soft); font-weight: 800; font-size: 13px; }
+  .flow-label { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--soft); font-weight: 800; margin: 18px 0 4px; }
+
+  .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; background: var(--card); margin-top: 14px; }
+  .sweep-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    background: var(--card);
+  }
+  .sweep-table th {
+    text-align: right;
+    background: #f1f5fa;
+    color: #566173;
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  .sweep-table td { text-align: right; padding: 9px 12px; border-bottom: 1px solid #eef1f6; color: #303a4a; white-space: nowrap; }
+  .sweep-table th.left, .sweep-table td.left { text-align: left; }
+  .sweep-table tbody tr:hover { background: #fafcff; }
+  .sweep-table tbody tr:last-child td { border-bottom: 0; }
+  .good { color: #147a6b; font-weight: 700; }
+  .bad { color: #a63a1e; font-weight: 700; }
+  .same { color: var(--soft); }
+
+  .note {
+    margin-top: 14px;
+    padding: 13px 15px;
+    border-radius: 10px;
+    background: #fffaf0;
+    border: 1px solid #f2e2bd;
+    color: #6b5a35;
+    font-size: 13px;
+  }
+  .note b { color: #4e3f20; }
+
+  .caveats { margin-top: 20px; padding: 18px 22px; border-radius: var(--radius); background: #f0f4fa; border: 1px solid #dce4f0; }
+  .caveats h3 { font-size: 14px; text-transform: uppercase; letter-spacing: 0.08em; color: #4a5870; }
+  .caveats ul { margin: 8px 0 0; padding-left: 18px; color: #55627a; font-size: 13.5px; }
+  .caveats li { margin: 5px 0; }
+
+  pre.commands {
+    margin: 16px 0 0;
+    padding: 18px;
+    border-radius: 12px;
+    background: #0f172a;
+    color: #dbe4f5;
+    overflow-x: auto;
+    font-size: 12.5px;
+    line-height: 1.8;
+  }
+  pre.commands .c { color: #7f8ea8; }
+
+  footer { border-top: 1px solid var(--line); padding: 28px 0 44px; color: var(--soft); font-size: 12.5px; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; }
+
+  @media (max-width: 980px) {
+    .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .two-col, .two-col.reverse { grid-template-columns: 1fr; }
+    .mem-row { grid-template-columns: 1fr; }
+    .zero-pipeline, .zero-pipeline.eight { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    h1 { font-size: 40px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <div class="eyebrow">GPT-1 from scratch · distributed training</div>
+    <h1>One model.<br><span class="accent">One-eighth of the gradients, too.</span></h1>
+    <p class="lede">
+      DDP and ZeRO-1 both keep a full gradient buffer on every GPU. This is a true
+      bucketed ZeRO-2 for the 116M-parameter GPT-1: parameters stay replicated, but
+      gradients accumulate straight into ~32 MiB reverse-order buckets, reduce-scatter
+      as they fill, and only the owned 1/8 slice survives. Adam state is sharded the
+      same way as ZeRO-1.
+    </p>
+    <div class="chips">
+      <span class="chip">8× B200</span>
+      <span class="chip">116,169,216 parameters</span>
+      <span class="chip">FP32</span>
+      <span class="chip">{{BUCKET_COUNT}} buckets · {{BUCKET_TARGET_MB}} target</span>
+      <span class="chip">14,521,152 parameters per shard</span>
+      <span class="chip">462M training tokens</span>
+    </div>
+    <div class="hero-meta">Generated {{GENERATED}} · data from the full TinyStories epoch, the 20-step DDP/ZeRO-1/ZeRO-2 benchmark, and the 2× B200 NCCL parity check</div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section id="summary">
+    <div class="kicker">At a glance</div>
+    <h2>ZeRO-1's memory win, plus the gradient buffer</h2>
+    <p class="section-intro">
+      One full epoch on the same data and schedule as the DDP and ZeRO-1 runs. ZeRO-2
+      removes the last replicated training-state buffer: <strong>{{ALLOC_SAVING_VS_Z1}} GB
+      less peak memory than ZeRO-1</strong>, for a {{Z2_VS_Z1_STEP}} step-time cost.
+    </p>
+    <div class="stats">{{STAT_CARDS}}</div>
+  </section>
+
+  <section id="memory">
+    <div class="kicker">Where the memory goes</div>
+    <h2>Shard gradients at the moment they are produced</h2>
+    <div class="two-col">
+      <div class="prose">
+        <p>
+          DDP replicates parameters (4Ψ bytes), gradients (4Ψ), and Adam's two FP32
+          moments (8Ψ) on every rank. ZeRO-1 keeps parameters and gradients replicated
+          and partitions only the 8Ψ bytes of moments. ZeRO-2 partitions both the
+          gradients and the moments, leaving parameters fully replicated for the
+          forward and backward passes.
+        </p>
+        <p>
+          At 116.2M parameters and N=8, per-GPU gradient plus Adam state falls from
+          <strong>{{DDP_GRAD_ADAM_MB}} MB in DDP to {{Z2_GRAD_ADAM_MB}} MB in ZeRO-2</strong>.
+          The gradient shard is {{GRAD_SHARD_MB}} MB and the Adam shard is
+          {{ADAM_SHARD_MB}} MB. Parameters remain {{PARAM_MB}} MB on every rank.
+        </p>
+        <div class="equation">
+          <span>DDP:</span><span class="res">4Ψ + 4Ψ + 8Ψ = 16Ψ bytes</span>
+          <span class="op">→</span>
+          <span>ZeRO-1:</span><span class="res">4Ψ + 4Ψ + 8Ψ/N</span>
+          <span class="op">→</span>
+          <span>ZeRO-2:</span><span class="res">4Ψ + 4Ψ/N + 8Ψ/N</span>
+        </div>
+        <p>
+          The implementation does not allocate one flat gradient buffer. Parameters
+          are views into a single padded <code>flatParam</code>; each parameter's
+          <code>.grad</code> is pointed at a slice of a lazily allocated bucket. When
+          the last parameter in a bucket produces its gradient, the bucket is
+          reduce-scattered and freed. A bounded queue keeps at most
+          <code>maxPendingBuckets = 2</code> bucket buffers alive, so the transient
+          scratch stays small even on the tied embedding's {{EMBEDDING_MB}} MB bucket.
+        </p>
+      </div>
+      <div class="card">
+        <div class="mem-map">
+          <div class="mem-row">
+            <div class="mem-label">DDP<small>every rank</small></div>
+            <div class="mem-bar">
+              <div class="mem-seg seg-param" style="flex:1">params<small>{{PARAM_MB}} MB</small></div>
+              <div class="mem-seg seg-grad" style="flex:1">grads<small>{{GRAD_MB}} MB</small></div>
+              <div class="mem-seg seg-adam" style="flex:2">Adam<small>{{ADAM_DDP_MB}} MB</small></div>
+            </div>
+          </div>
+          <div class="mem-row">
+            <div class="mem-label">ZeRO-1<small>shard moments</small></div>
+            <div class="mem-bar">
+              <div class="mem-seg seg-param" style="flex:1">params<small>{{PARAM_MB}} MB</small></div>
+              <div class="mem-seg seg-grad" style="flex:1">grads<small>{{GRAD_MB}} MB</small></div>
+              <div class="mem-shards">
+                <div class="mem-shard">0</div><div class="mem-shard">1</div>
+                <div class="mem-shard">2</div><div class="mem-shard owned" title="owned Adam shard · {{ADAM_SHARD_MB}} MB">r</div>
+                <div class="mem-shard">4</div><div class="mem-shard">5</div>
+                <div class="mem-shard">6</div><div class="mem-shard">7</div>
+              </div>
+            </div>
+          </div>
+          <div class="mem-row">
+            <div class="mem-label">ZeRO-2<small>shard grads + moments</small></div>
+            <div class="mem-bar">
+              <div class="mem-seg seg-param" style="flex:1">params<small>{{PARAM_MB}} MB</small></div>
+              <div class="mem-shards grads">
+                <div class="mem-shard">0</div><div class="mem-shard">1</div>
+                <div class="mem-shard">2</div><div class="mem-shard owned" title="owned gradient shard · {{GRAD_SHARD_MB}} MB">r</div>
+                <div class="mem-shard">4</div><div class="mem-shard">5</div>
+                <div class="mem-shard">6</div><div class="mem-shard">7</div>
+              </div>
+              <div class="mem-shards">
+                <div class="mem-shard">0</div><div class="mem-shard">1</div>
+                <div class="mem-shard">2</div><div class="mem-shard owned" title="owned Adam shard · {{ADAM_SHARD_MB}} MB">r</div>
+                <div class="mem-shard">4</div><div class="mem-shard">5</div>
+                <div class="mem-shard">6</div><div class="mem-shard">7</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="mem-caption">Only the highlighted chunk of each shard is resident on a rank; the other seven live on the other GPUs. Owned chunks: ZeRO-1 Adam {{ADAM_SHARD_MB}} MB; ZeRO-2 gradient {{GRAD_SHARD_MB}} MB and Adam {{ADAM_SHARD_MB}} MB. Parameters are replicated in all three modes.</p>
+      </div>
+    </div>
+    <div class="card chart-card">
+      <div class="chart">{{MEMORY_BREAKDOWN_CHART}}</div>
+      <p class="chart-caption">Textbook per-GPU state (parameters + gradients + Adam moments), excluding activations and transient bucket scratch: {{DDP_TOTAL_MB}} MB → {{Z1_TOTAL_MB}} MB → {{Z2_TOTAL_MB}} MB. The textbook ZeRO-2 saving vs ZeRO-1 is 407 MB (the replicated 7/8 of the gradient buffer); the measured saving is {{FULL_GRAD_MB}} MB because the ZeRO-1 engine also carries an uncounted {{GRAD_SHARD_MB}} MB reduce-scatter buffer.</p>
+    </div>
+    <div class="card chart-card">
+      <div class="chart">{{MEMORY_CHART}}</div>
+      <p class="chart-caption">Measured peak memory over the full epoch. Peak allocated falls {{ALLOC_SAVING_VS_DDP}} GB vs DDP and {{ALLOC_SAVING_VS_Z1}} GB vs ZeRO-1. Reserved memory is the CUDA allocator's cache and sits above the allocated line for all three engines; the full-run checkpoints are written once at the end.</p>
+    </div>
+  </section>
+
+  <section id="buckets">
+    <div class="kicker">Bucket anatomy</div>
+    <h2>{{BUCKET_COUNT}} buckets, one interleaved shard</h2>
+    <p class="section-intro">
+      Buckets are planned in reverse model order so the last layers reduce first.
+      Each bucket is padded to a multiple of the world size; rank <em>r</em> owns
+      the <em>r</em>-th contiguous chunk of every bucket, and the optimizer shard
+      is the concatenation of those chunks.
+    </p>
+    <div class="card">
+      <div class="bucket-strip">{{BUCKET_STRIP}}</div>
+      <div class="bucket-legend">
+        <span><span class="swatch small"></span>transformer buckets · ~28–30 MB each</span>
+        <span><span class="swatch big"></span>tied token embedding · {{EMBEDDING_MB}} MB, isolated</span>
+        <span>padding overhead: {{BUCKET_PADDING}} elements</span>
+      </div>
+      <div class="equation">
+        <span>bucket of B params</span><span class="op">→</span>
+        <span>pad to N · ceil(B / N)</span><span class="op">→</span>
+        <span>rank r owns [r · ceil(B/N), (r+1) · ceil(B/N))</span>
+      </div>
+      <p class="chart-caption">
+        The 30.72M-parameter embedding is 123 MB, far larger than a transformer
+        bucket, so it forms its own bucket instead of dragging an entire extra
+        bucket's worth of parameters with it. Its output-projection gradient arrives
+        early in backward, but the bucket is not ready until the embedding's own
+        gradient arrives; the early contribution waits in autograd scratch.
+      </p>
+    </div>
+  </section>
+
+  <section id="step">
+    <div class="kicker">One optimizer step</div>
+    <h2>Reduce-scatter in the shadow of backward</h2>
+    <p class="section-intro">
+      Communication volume is unchanged, but the schedule is different: ZeRO-2
+      starts reducing as soon as the last layer's bucket is full, overlapping
+      collectives with the rest of backward.
+    </p>
+    <div class="zero-pipeline eight">
+      <div class="zstage"><span class="tag">1 · forward</span><b>Full model</b><small>Every rank runs the same weights on its own data shard.</small></div>
+      <div class="zstage"><span class="tag">2 · backward</span><b>Last layers first</b><small>Autograd walks the model in reverse; gradients fill the newest bucket.</small></div>
+      <div class="zstage scratch"><span class="tag">3 · accumulate</span><b>Bucket fills</b><small>Each <code>.grad</code> is a view into the bucket; no flat gradient buffer exists.</small></div>
+      <div class="zstage comm"><span class="tag">4 · communication</span><b>Async reduce-scatter</b><small>The full bucket is summed; rank r keeps its 1/8 chunk of this bucket.</small></div>
+      <div class="zstage"><span class="tag">5 · release</span><b>Free the bucket</b><small>The buffer is dropped; at most two reduced buckets are pending at once.</small></div>
+      <div class="zstage"><span class="tag">6 · scaling</span><b>Average + clip</b><small>Divide the shard by N to match DDP, then all-reduce one scalar for the global norm.</small></div>
+      <div class="zstage opt"><span class="tag">7 · optimizer</span><b>Local Adam</b><small>Bias correction, weight decay, and the update run only on the owned chunks.</small></div>
+      <div class="zstage comm"><span class="tag">8 · communication</span><b>All-gather</b><small>Collect the eight updated chunks per bucket back into the full parameter buffer.</small></div>
+    </div>
+    <div class="card">
+      <div class="equation">
+        <span>reduce-scatter</span><span class="op">+</span><span>all-gather</span>
+        <span class="op">=</span>
+        <span>2Ψ · (N−1)/N</span>
+        <span class="dim">= {{COMM_MB}} MB per rank per step</span>
+        <span class="op">=</span>
+        <span>DDP all-reduce</span>
+      </div>
+      <p class="chart-caption" style="margin-top:0">
+        With Ψ = 116.17M FP32 parameters and N=8, each collective moves about 407 MB
+        per rank, for 813 MB round-trip. ZeRO-2 issues {{BUCKET_COUNT}} smaller
+        collectives instead of one flat collective; the overlap hides most of the
+        extra launch cost, leaving a {{Z2_VS_Z1_STEP}} steady step-time penalty
+        relative to ZeRO-1.
+      </p>
+    </div>
+    <div class="card chart-card">
+      <div class="chart">{{THROUGHPUT_CHART}}</div>
+      <p class="chart-caption">Same 8×B200 allocation and full-epoch schedule. Steady-state throughput excludes the first 10 steps; the end-to-end number includes startup and validation.</p>
+    </div>
+  </section>
+
+  <section id="parity">
+    <div class="kicker">Does it change the math?</div>
+    <h2>Identical on short horizons, within the run spread at the end</h2>
+    <p class="section-intro">
+      DDP all-reduces its autograd buckets; ZeRO-1 reduce-scatters one flat buffer;
+      ZeRO-2 reduce-scatters many buckets. Only floating-point reduction order
+      differs. Over a few steps that is invisible; over 14,000 steps, training's
+      own chaos amplifies it.
+    </p>
+    <div class="card chart-card">
+      <div class="chart">{{PARITY_CHART}}</div>
+      <p class="chart-caption">20-step benchmark from identical initialization and data. The three loss curves are indistinguishable at this scale; the lower panel is the absolute difference from DDP, peaking at {{BENCH_LOSS}}.</p>
+    </div>
+    <div class="table-wrap">{{PARITY_TABLE}}</div>
+    <div class="note">
+      <b>Why the full-epoch curves diverge in the middle:</b> after warmup the model
+      is sensitive to tiny gradient differences. A 1e-7 per-step difference can grow
+      into a visible gap in individual checkpoints; ZeRO-2's largest gap to DDP is
+      {{MAX_VAL_GAP_VS_DDP}} at step 2,000. That is comparable to the
+      DDP-vs-ZeRO-1 spread ({{MAX_VAL_GAP_Z1_VS_DDP}}) and is not evidence of a
+      different objective. The right comparison is the loss envelope and the best
+      checkpoint, not bitwise agreement at every step.
+    </div>
+    <div class="card chart-card">
+      <div class="chart">{{VAL_CHART}}</div>
+      <p class="chart-caption">Validation loss every 1,000 steps for the three full epochs. Best: {{DDP_BEST}} (DDP) vs {{Z1_BEST}} (ZeRO-1) vs {{Z2_BEST}} (ZeRO-2). Final: {{DDP_FINAL}} vs {{Z1_FINAL}} vs {{Z2_FINAL}}.</p>
+    </div>
+  </section>
+
+  <section id="epoch">
+    <div class="kicker">Full epoch</div>
+    <h2>Twenty minutes, {{ALLOC_SAVING_VS_Z1}} GB lighter than ZeRO-1</h2>
+    <p class="section-intro">
+      14,108 optimizer steps of 32,768 tokens each: 462.3M tokens, one pass over
+      TinyStories. All three runs use the paper optimizer settings and the same seed.
+    </p>
+    <div class="table-wrap">{{COMPARISON_TABLE}}</div>
+    <ul class="findings">{{FINDINGS}}</ul>
+  </section>
+
+  <section id="checkpoints">
+    <div class="kicker">Checkpointing</div>
+    <h2>Save consolidated, load in natural order</h2>
+    <div class="two-col">
+      <div class="prose">
+        <p>
+          A ZeRO-2 checkpoint cannot be a plain optimizer <code>state_dict</code>:
+          the moments live on eight different GPUs and the shard layout is
+          bucket-interleaved. On save, every rank contributes its shard to a
+          collective gather; rank 0 scatters each bucket's chunk back into natural
+          model-parameter order and writes one consolidated
+          <code>zero2State</code> next to the weights.
+        </p>
+        <p>
+          On load, the file is read on CPU and each rank assembles its bucket chunks
+          from the natural-order moments. Because the stored state is independent of
+          bucket layout, the checkpoint is <strong>world-size and bucket-size
+          agnostic</strong>: a run saved on 8 GPUs can resume on 2, 4, or 1, with a
+          different <code>--zero2-bucket-bytes</code> if desired.
+        </p>
+        <p>
+          Resuming a DDP or ZeRO-1 checkpoint under ZeRO-2 transfers model weights
+          only and starts Adam fresh; the same is true in reverse. Moments are never
+          silently reinterpreted. The collective save path was exercised at 8×B200,
+          and the cross-world-size resume path was exercised at 2→1 and 1→2 on CPU.
+        </p>
+      </div>
+      <div class="card">
+        <div class="flow-label">Save</div>
+        <div class="checkpoint-flow">
+          <div class="cf-box"><b>8 × shard</b><span>{{ADAM_SHARD_MB}} MB moments each</span></div>
+          <div class="cf-arrow">→</div>
+          <div class="cf-box accent"><b>rank 0</b><span>gather → {{ADAM_DDP_MB}} MB</span></div>
+          <div class="cf-arrow">→</div>
+          <div class="cf-box strong"><b>{{CHECKPOINT_GB}} GB file</b><span>weights + moments</span></div>
+        </div>
+        <div class="flow-label">Resume</div>
+        <div class="checkpoint-flow">
+          <div class="cf-box strong"><b>checkpoint</b><span>CPU, weights_only</span></div>
+          <div class="cf-arrow">→</div>
+          <div class="cf-box"><b>natural order</b><span>slice by bucket + rank</span></div>
+          <div class="cf-arrow">→</div>
+          <div class="cf-box accent"><b>Adam ready</b><span>step count restored</span></div>
+        </div>
+        <p class="mem-caption">Validated with a live 8×B200 save → resume, plus 2→1 and 1→2 world-size changes and an A=4 accumulation run on CPU.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="reproduce">
+    <div class="kicker">Reproduce</div>
+    <h2>Run it yourself</h2>
+    <pre class="commands"><span class="c"># 20-step DDP vs ZeRO-1 vs ZeRO-2 benchmark (loss, memory, tokens/s)</span>
+modal run modal_train.py --mode zero2bench
+
+<span class="c"># 2× B200 NCCL parity check (DDP vs ZeRO-1 vs ZeRO-2)</span>
+modal run modal_train.py --mode zero2parity
+
+<span class="c"># Full 8× B200 ZeRO-2 epoch</span>
+modal run modal_train.py --mode zero2full
+
+<span class="c"># Rebuild this page</span>
+python profiling/explain_zero2.py</pre>
+    <div class="caveats">
+      <h3>Caveats</h3>
+      <ul>
+        <li>One seed and one full epoch per engine. The short-horizon agreement is tight, but this is not a multi-seed convergence study; the full-epoch endpoint differs by {{FINAL_GAP_VS_DDP}} loss ({{FINAL_GAP_PCT}}).</li>
+        <li>Peak allocated memory includes live bucket scratch, autograd scratch for the tied embedding's early output projection, and validation activations. The theoretical 639 MB state figure excludes all of that.</li>
+        <li>The 20-step benchmark runs DDP first on the same allocation, so DDP pays the one-time CUDA initialization; steady-state numbers exclude the first 10 steps.</li>
+        <li>The engine is FP32-only. AMP/bf16 and activation checkpointing are orthogonal and not implemented here.</li>
+        <li>TinyStories at about 4 tokens per parameter is a systems test, not a reproduction of the paper's 100-epoch BooksCorpus schedule.</li>
+        <li>Bucket count and padding depend on the 32 MiB target and the model's parameter grouping; the measured run had {{BUCKET_COUNT}} buckets and {{BUCKET_PADDING}} padding elements.</li>
+      </ul>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>GPT-1 from Scratch · ZeRO-2 explainer</span>
+    <span>Raw results: profiler_logs/zero2/zero2_benchmark.json · profiler_logs/zero2/zero2_parity.json · profiler_logs/zero2/full/run_summary.json</span>
+  </div>
+</footer>
+
+</body>
+</html>

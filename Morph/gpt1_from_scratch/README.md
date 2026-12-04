@@ -18,6 +18,8 @@ https://arxiv.org/abs/1801.06146
 
 `--zero1` replaces DDP with a true ZeRO-1 engine (`zero1.py`). Parameters and gradients stay replicated, but Adam's `exp_avg` and `exp_avg_sq` are flattened into one buffer and partitioned across ranks. Each step reduce-scatters gradients, applies Adam to the owned slice, then all-gathers the updated parameters. Communication volume matches DDP's all-reduce, while optimizer memory drops from `2Ψ` to `2Ψ/N`: at 8 GPUs the 116M-parameter model saves about 0.81 GB of Adam state per GPU. The engine is FP32-only. ZeRO-1 checkpoints store the consolidated optimizer state and can resume at a different world size; resuming across DDP and ZeRO-1 transfers weights only and restarts Adam moments. `zero1_parity.py` compares the two paths on identical inputs.
 
+`--zero2` replaces DDP with a true bucketed ZeRO-2 engine (`zero2.py`). Parameters stay replicated, but each parameter's gradient is accumulated directly into a lazily allocated ~32 MiB reverse-order bucket; when the last parameter in a bucket produces its gradient, the bucket is reduce-scattered asynchronously on a second CUDA stream, rank `r` keeps the `r`-th chunk, and the buffer is released. Only the owned `1/N` gradient shard and the owned `1/N` Adam shard stay resident. The tied 30.72M-parameter token embedding forms its own 123 MB bucket. Communication volume matches DDP, but the collectives are smaller and overlap with backward. At 8 GPUs ZeRO-2 keeps about 174 MB of gradient + Adam state per GPU, versus 639 MB for the ZeRO-1 engine (full gradients + reduce-scatter buffer + Adam shard) and 1.39 GB for DDP. ZeRO-2 checkpoints store consolidated moments in natural parameter order, so they can resume at a different world size or bucket size; resuming across DDP/ZeRO-1/ZeRO-2 transfers weights only. `zero2_parity.py` compares all three paths on identical inputs.
+
 ### Generation
 
 ## Implementation Checklist
@@ -87,9 +89,15 @@ GPT-1 116M on TinyStories (40k BPE, 462M train tokens), FP32, `T=512`, on Modal 
 | Run | GPUs | Global batch | Steps | Final val loss | Steady step | Steady tokens/s | Peak alloc/GPU |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Throughput check | 1 | 8 | 100 | 5.299* | 82.99 ms | 49,358 | 11.75 GB |
-| Full epoch | 8 | 64 | 14,108 | 4.454 | 88.70 ms | 369,411 | 12.22 GB |
+| Full epoch (DDP) | 8 | 64 | 14,108 | 4.454 | 88.70 ms | 369,411 | 12.22 GB |
+| Full epoch (ZeRO-1) | 8 | 64 | 14,108 | 4.453 | 82.48 ms | 397,291 | 11.42 GB |
+| Full epoch (ZeRO-2) | 8 | 64 | 14,108 | 4.491 | 84.59 ms | 387,390 | 10.95 GB |
 
-The full epoch ran at 369,411 tok/s, 7.48× the separate one-GPU reference (93.5% of linear); DDP adds 6.9% to step time. End-to-end throughput including validation and checkpointing is 359,985 tok/s, and the training loop took 21.4 minutes. Best validation loss was 4.438 (final perplexity 85.99). The checkpoint is `weights/full/gpt1_step_0014108.pt` in the `gpt1-training` Modal volume.
+\*The single-GPU row uses a 100-step schedule with a 10-step warmup, so its loss is not comparable to the full epoch.
+
+The DDP full epoch ran at 369,411 tok/s, 7.48× the separate one-GPU reference (93.5% of linear); DDP adds 6.9% to step time. End-to-end throughput including validation and checkpointing is 359,985 tok/s, and the training loop took 21.4 minutes. Best validation loss was 4.438 (final perplexity 85.99). The checkpoint is `weights/full/gpt1_step_0014108.pt` in the `gpt1-training` Modal volume.
+
+The same epoch under ZeRO-1 ran at 397,291 tok/s steady (7.5% faster) and finished in 20.0 minutes, with peak allocation down to 11.42 GB/GPU. Best validation loss was 4.437 and final 4.453 (perplexity 85.91), within 0.001 of DDP at the endpoint. Mid-run validation checkpoints differ by up to 0.068 because the two runs reduce gradients in a different order and training amplifies tiny floating-point differences; the trajectories reconverge as the learning rate anneals. The checkpoint is `weights/full_zero1/gpt1_step_0014108.pt`; see [`profiler_logs/zero1/explainer.html`](profiler_logs/zero1/explainer.html) for the full comparison.
 
 ### Distributed scaling
 
@@ -115,7 +123,25 @@ At a fixed global batch of 64, accumulation trades speed for memory: `B=8/A=1` r
 
 The two loss trajectories agree to 2.4e-7 max absolute difference across all 20 steps, and the optimizer shard is exactly 14,521,152 parameters (`116,169,216 / 8`). ZeRO-1 lowers peak allocated memory by 0.80 GB/GPU and peak reserved memory by 1.03 GB/GPU, matching the 0.81 GB of Adam moments that move off each GPU. Steady-state throughput was 6.9% higher for ZeRO-1 in this back-to-back run; total wall time is not comparable because the first run paid the one-time CUDA initialization. A separate 2×B200 NCCL parity check reports a 4.8e-7 max loss difference, 1.0e-7 relative gradient-norm difference, and 5.2e-6 relative parameter L2 difference over 5 steps. Raw results: [`profiler_logs/zero1/zero1_benchmark.json`](profiler_logs/zero1/zero1_benchmark.json) and [`profiler_logs/zero1/zero1_parity.json`](profiler_logs/zero1/zero1_parity.json).
 
-\*The single-GPU row uses a 100-step schedule with a 10-step warmup, so its loss is not comparable to the full epoch.
+**Full epoch.** The 14,108-step run starting from the same seed matched DDP's quality while keeping the memory and throughput gains: final validation loss 4.4533 vs 4.4543 (perplexity 85.91 vs 85.99), best 4.4368 vs 4.4385. Peak allocated memory was 11.417 GB vs 12.216 GB/GPU (0.80 GB saved); peak reserved was 15.678 GB vs 16.704 GB. Steady step time was 82.48 ms vs 88.70 ms, or 397,291 tok/s vs 369,411 tok/s. Validation loss every 1,000 steps tells the honest version of the parity story: the 20-step and 2×GPU checks are bitwise-tight, but over a full epoch the two runs drift apart in the middle (max gap 0.068 at step 2,000, 0.042 at step 7,000) and reconverge to a 0.001 endpoint difference. That is expected: reduce-scatter and all-reduce sum in different orders, and a long training run amplifies 1e-7 differences into visibly different individual checkpoints even when the optimization is statistically the same. The full results, including validation curves and memory breakdowns, are in [`profiler_logs/zero1/explainer.html`](profiler_logs/zero1/explainer.html); the run summary is [`profiler_logs/zero1/full/run_summary.json`](profiler_logs/zero1/full/run_summary.json).
+
+### ZeRO-2
+
+`--zero2` is a true bucketed ZeRO-2 engine (`zero2.py`), not `ZeroRedundancyOptimizer`. Parameters remain replicated; gradients are accumulated into ~32 MiB reverse-order buckets and reduce-scattered as soon as each bucket is complete. Rank `r` keeps the `r`-th chunk of every bucket, the optimizer shard is the concatenation of those chunks, and the bucket buffer is freed. A bounded pending queue (two buckets) keeps transient scratch small. The tied token embedding is isolated in its own 123 MB bucket; its early output-projection gradient waits in autograd scratch until the embedding gradient arrives.
+
+20-step three-way run on the same `B200:8` allocation, `B=8`, `A=1`, global batch 64, checkpointing disabled. All three engines start from the same seed and model initialization.
+
+| Run | Final loss | Peak alloc/GPU | Peak reserved/GPU | Steady step | Steady tokens/s |
+|---|---:|---:|---:|---:|---:|
+| DDP | 7.8986 | 12.22 GB | 12.77 GB | 89.22 ms | 367,289 |
+| ZeRO-1 | 7.8986 | 11.42 GB | 11.75 GB | 82.10 ms | 399,118 |
+| ZeRO-2 | 7.8986 | 10.95 GB | 11.28 GB | 85.07 ms | 385,172 |
+
+The DDP and ZeRO-1 rows are from the three-way re-run; their timings differ from the earlier two-way table by about 2%, while memory and loss are unchanged. All three loss trajectories agree to 3.6e-7 max absolute difference across the 20 steps. The optimizer shard is exactly 14,521,152 parameters (`116,169,216 / 8`), and the 13 buckets sum to exactly 116,169,216 elements with zero padding. ZeRO-2 lowers peak allocated memory by 1.26 GB/GPU vs DDP and 0.47 GB vs ZeRO-1. Of that 0.47 GB, 0.41 GB is the replicated 7/8 of the gradient buffer and 0.06 GB is the separate 58 MB reduce-scatter buffer the ZeRO-1 engine keeps; the textbook 0.41 GB understates the engine-level saving. The 20-step step time is 3.6% higher than ZeRO-1 but 4.9% lower than DDP. A separate 2×B200 NCCL parity check reports a 4.8e-7 max loss difference, 1.0e-7 relative gradient-norm difference, and 5.2e-6 relative parameter L2 difference vs DDP; ZeRO-1 vs ZeRO-2 is bitwise identical on the same check. Raw results: [`profiler_logs/zero2/zero2_benchmark.json`](profiler_logs/zero2/zero2_benchmark.json) and [`profiler_logs/zero2/zero2_parity.json`](profiler_logs/zero2/zero2_parity.json).
+
+**Full epoch.** The 14,108-step run finished in 20.45 minutes at 387,390 tok/s steady (84.59 ms/step), with peak allocated memory 10.952 GB and peak reserved 15.213 GB. That is 0.47 GB less allocated memory than ZeRO-1 and 1.26 GB less than DDP, for a 2.6% steady step-time cost vs ZeRO-1 (and 4.9% faster than DDP). The endpoint is 4.4913 validation loss (perplexity 89.24) vs 4.4543 for DDP and 4.4533 for ZeRO-1; best is 4.4424 vs 4.4385 and 4.4368. The best checkpoint is within 0.004, but the endpoint is 0.037 higher (0.8%). The full validation curves show ZeRO-2's largest mid-run gap to DDP is 0.085 at step 2,000, comparable to the 0.068 DDP-vs-ZeRO-1 spread; the endpoint gap is larger than ZeRO-1's 0.001, so the honest summary is the same optimization with a different reduction-order trajectory, not bitwise agreement at 14k steps. The full results, including bucket anatomy, validation curves, and memory breakdowns, are in [`profiler_logs/zero2/explainer.html`](profiler_logs/zero2/explainer.html); the run summary is [`profiler_logs/zero2/full/run_summary.json`](profiler_logs/zero2/full/run_summary.json).
+
+**Checkpointing.** Save is collective: every rank contributes its shard, rank 0 scatters each bucket's chunk back into natural parameter order and writes one consolidated `zero2State` (1.39 GB with weights). Load is local and bucket-layout independent, so a checkpoint saved on 8 GPUs can resume on 2, 4, or 1 with a different `--zero2-bucket-bytes`. Resuming across DDP/ZeRO-1/ZeRO-2 transfers weights only and restarts Adam. The 8×B200 save path, 2→1 and 1→2 world-size changes, and `A=4` accumulation were all exercised.
 
 Validation uses a fixed sample of 20 batches × 16 sequences, not the full 4.6M-token validation split. This is one epoch on TinyStories, about 4 tokens per parameter, not a reproduction of the paper's 100-epoch BooksCorpus schedule.
 
@@ -138,9 +164,32 @@ Validation uses a fixed sample of 20 batches × 16 sequences, not the full 4.6M-
     # 2× B200 NCCL parity check for the ZeRO-1 engine
     modal run modal_train.py --mode zero1parity
 
-    # Fetch the summary and final checkpoint
+    # Rebuild the ZeRO-1 explainer
+    python profiling/explain_zero1.py
+
+    # Same run with ZeRO-2 (same flags)
+    modal run modal_train.py --mode zero2full
+
+    # Continue a checkpoint under ZeRO-2 (weights only; Adam restarts)
+    modal run modal_train.py --mode zero2full --epochs 2 \
+      --resume /training/weights/full_zero1/gpt1_step_0014108.pt
+
+    # 20-step DDP vs ZeRO-1 vs ZeRO-2 benchmark: loss, memory, tokens/s
+    modal run modal_train.py --mode zero2bench
+
+    # 2× B200 NCCL parity check for all three engines
+    modal run modal_train.py --mode zero2parity
+
+    # Rebuild the ZeRO-2 explainer
+    python profiling/explain_zero2.py
+
+    # Fetch the summaries and final checkpoints
     modal volume get gpt1-training weights/full/run_summary.json .
     modal volume get gpt1-training weights/full/gpt1_step_0014108.pt .
+    modal volume get gpt1-training weights/full_zero1/run_summary.json .
+    modal volume get gpt1-training weights/full_zero1/gpt1_step_0014108.pt .
+    modal volume get gpt1-training weights/full_zero2/run_summary.json .
+    modal volume get gpt1-training weights/full_zero2/gpt1_step_0014108.pt .
 
 ## Open Questions
 
