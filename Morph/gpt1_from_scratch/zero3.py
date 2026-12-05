@@ -762,7 +762,12 @@ class Zero3Engine:
         for info in self.shardedInfos:
             fullWeight = _allGatherFlat(info.parameter, info.fullNumel)
             if self.rank == 0:
-                state[info.name] = fullWeight.detach().cpu().clone()
+                state[info.name] = (
+                    fullWeight.detach()
+                    .reshape(info.fullShape)
+                    .cpu()
+                    .clone()
+                )
 
         if self.rank == 0:
             shardedNames = set(self.shardedByName)

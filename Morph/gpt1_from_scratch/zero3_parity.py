@@ -109,11 +109,12 @@ def verifyLoadedState(engine, checkpoint):
     """
     modelState = checkpoint["modelState"]
     optimizerState = checkpoint["optimizerState"]
+    device = engine.device
 
     localModelDifference = 0.0
     localMomentDifference = 0.0
     for info in engine.shardedInfos:
-        fullWeight = modelState[info.name].detach().reshape(-1)
+        fullWeight = modelState[info.name].detach().reshape(-1).to(device)
         start = engine.rank * info.chunkSize
         end = min(start + info.chunkSize, info.fullNumel)
         actual = info.parameter.detach().reshape(-1)
@@ -131,8 +132,10 @@ def verifyLoadedState(engine, checkpoint):
                 actual[end - start:].abs().max().item(),
             )
 
-        fullExpAvg = optimizerState["expAvg"][info.name].detach().reshape(-1)
-        fullExpAvgSq = optimizerState["expAvgSq"][info.name].detach().reshape(-1)
+        fullExpAvg = optimizerState["expAvg"][info.name].detach().reshape(-1).to(device)
+        fullExpAvgSq = (
+            optimizerState["expAvgSq"][info.name].detach().reshape(-1).to(device)
+        )
         if end > start:
             localMomentDifference = max(
                 localMomentDifference,
@@ -155,15 +158,27 @@ def verifyLoadedState(engine, checkpoint):
     for info in engine.replicatedInfos:
         localModelDifference = max(
             localModelDifference,
-            (info.parameter.detach().reshape(-1) - modelState[info.name].detach().reshape(-1))
+            (
+                info.parameter.detach().reshape(-1)
+                - modelState[info.name].detach().reshape(-1).to(device)
+            )
             .abs()
             .max()
             .item(),
         )
         localMomentDifference = max(
             localMomentDifference,
-            (engine.expAvg[info.name] - optimizerState["expAvg"][info.name]).abs().max().item(),
-            (engine.expAvgSq[info.name] - optimizerState["expAvgSq"][info.name]).abs().max().item(),
+            (engine.expAvg[info.name] - optimizerState["expAvg"][info.name].to(device))
+            .abs()
+            .max()
+            .item(),
+            (
+                engine.expAvgSq[info.name]
+                - optimizerState["expAvgSq"][info.name].to(device)
+            )
+            .abs()
+            .max()
+            .item(),
         )
 
     fullModelVector = torch.cat(
