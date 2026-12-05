@@ -108,6 +108,18 @@ class DecoderBlock(nn.Module):
         return x
 
 
+class TiedTokenEmbedding(nn.Embedding):
+    """Token embedding that also serves as the tied output projection.
+
+    Keeping the projection behind a method lets the ZeRO-3 engine replace the
+    embedding with a sharded implementation without changing the model's
+    forward pass or its state-dict keys.
+    """
+
+    def project(self, x):
+        return F.linear(x, self.weight)
+
+
 class GPT1(nn.Module):
     def __init__(
         self,
@@ -127,7 +139,7 @@ class GPT1(nn.Module):
         self.dModel = dModel
         self.useActivationCheckpointing = useActivationCheckpointing
 
-        self.tokenEmbedding = nn.Embedding(vocabSize, dModel)
+        self.tokenEmbedding = TiedTokenEmbedding(vocabSize, dModel)
         self.positionEmbedding = nn.Embedding(contextLen, dModel)
         self.embeddingDropout = nn.Dropout(dropout)
 
@@ -170,7 +182,7 @@ class GPT1(nn.Module):
         x = self.finalNorm(x)
 
         # GPT-1 ties the output projection to the token embedding matrix.
-        logits = F.linear(x, self.tokenEmbedding.weight)
+        logits = self.tokenEmbedding.project(x)
 
         loss = None
         if targets is not None:

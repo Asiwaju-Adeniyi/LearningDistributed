@@ -138,8 +138,16 @@ def validateConfig(config):
             raise ValueError(f"{intervalKey} must be positive")
     if config["warmupSteps"] < 0:
         raise ValueError("warmupSteps must be non-negative")
-    if config.get("zero1", False) and config.get("zero2", False):
-        raise ValueError("zero1 and zero2 are mutually exclusive")
+    enabledZeroStages = [
+        stage
+        for stage in ("zero1", "zero2", "zero3")
+        if config.get(stage, False)
+    ]
+    if len(enabledZeroStages) > 1:
+        raise ValueError(
+            f"{', '.join(enabledZeroStages)} are mutually exclusive; "
+            "enable at most one ZeRO stage"
+        )
     if config.get("zero2BucketBytes", 1) <= 0:
         raise ValueError("zero2BucketBytes must be positive")
 
@@ -152,6 +160,7 @@ def getConfig(preset="run", dataDir=None, weightsDir=None):
     config["preset"] = preset
     config.setdefault("zero1", False)
     config.setdefault("zero2", False)
+    config.setdefault("zero3", False)
     config.setdefault("zero2BucketBytes", 32 * 1024 * 1024)
 
     if dataDir is None:

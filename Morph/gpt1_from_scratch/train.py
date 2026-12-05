@@ -35,6 +35,7 @@ from model import buildGpt1, countParameters, estimateParameterCount
 from tokenizer import getTokenId, loadTokenizer
 from zero1 import Zero1Engine
 from zero2 import Zero2Engine
+from zero3 import Zero3Engine
 
 
 def log(message):
@@ -81,7 +82,15 @@ def saveCheckpoint(
     globalStep: int,
     zero1State=None,
     zero2State=None,
+    zero3State=None,
+    modelStateDict=None,
 ):
+    if isinstance(optimizer, Zero3Engine):
+        if zero3State is None or modelStateDict is None:
+            raise ValueError(
+                "ZeRO-3 checkpoints require consolidated model and optimizer state"
+            )
+
     modelFilename = Path(getWeightsFilePath(config, globalStep))
     modelFilename.parent.mkdir(parents=True, exist_ok=True)
     temporaryFilename = Path(str(modelFilename) + ".tmp")
@@ -89,17 +98,25 @@ def saveCheckpoint(
     checkpoint = {
         "epoch": epoch,
         "globalStep": globalStep,
-        "modelStateDict": unwrapModel(model).state_dict(),
+        "modelStateDict": (
+            modelStateDict
+            if modelStateDict is not None
+            else unwrapModel(model).state_dict()
+        ),
         "config": config,
     }
     if zero1State is not None:
         checkpoint["zero1State"] = zero1State
     elif zero2State is not None:
         checkpoint["zero2State"] = zero2State
+    elif zero3State is not None:
+        checkpoint["zero3State"] = zero3State
     elif isinstance(optimizer, Zero1Engine):
         raise ValueError("ZeRO-1 checkpoints require a consolidated zero1State")
     elif isinstance(optimizer, Zero2Engine):
         raise ValueError("ZeRO-2 checkpoints require a consolidated zero2State")
+    elif isinstance(optimizer, Zero3Engine):
+        raise ValueError("ZeRO-3 checkpoints require a consolidated zero3State")
     else:
         checkpoint["optimizerStateDict"] = optimizer.state_dict()
 
@@ -127,19 +144,27 @@ def loadCheckpoint(model, optimizer, config, device):
 
     isZero1 = isinstance(optimizer, Zero1Engine)
     isZero2 = isinstance(optimizer, Zero2Engine)
+    isZero3 = isinstance(optimizer, Zero3Engine)
     # ZeRO engines load optimizer state on CPU and copy only their shard to
     # the device; DDP keeps the historical behavior.
-    loadLocation = "cpu" if (isZero1 or isZero2) else device
+    loadLocation = "cpu" if (isZero1 or isZero2 or isZero3) else device
     checkpoint = torch.load(
         modelFilename,
         map_location=loadLocation,
         weights_only=True,
     )
 
-    unwrapModel(model).load_state_dict(checkpoint["modelStateDict"])
+    if isZero3:
+        # The checkpoint stores full weights; scatter them into this rank's
+        # shards. This is why a ZeRO-3 checkpoint can be resumed at any world
+        # size.
+        optimizer.loadModelStateDict(checkpoint["modelStateDict"])
+    else:
+        unwrapModel(model).load_state_dict(checkpoint["modelStateDict"])
 
     zero1State = checkpoint.get("zero1State")
     zero2State = checkpoint.get("zero2State")
+    zero3State = checkpoint.get("zero3State")
     optimizerState = checkpoint.get("optimizerStateDict")
 
     if isZero1:
@@ -151,7 +176,7 @@ def loadCheckpoint(model, optimizer, config, device):
                 f"saved world size {zero1State.get('worldSize', '?')}, "
                 f"local shard {optimizer.shardNumel:,}"
             )
-        elif zero2State is not None or optimizerState is not None:
+        elif zero2State is not None or zero3State is not None or optimizerState is not None:
             log(
                 "Checkpoint has non-ZeRO-1 optimizer state; "
                 "starting ZeRO-1 Adam moments fresh"
@@ -167,17 +192,33 @@ def loadCheckpoint(model, optimizer, config, device):
                 f"saved world size {zero2State.get('worldSize', '?')}, "
                 f"local shard {optimizer.shardNumel:,}"
             )
-        elif zero1State is not None or optimizerState is not None:
+        elif zero1State is not None or zero3State is not None or optimizerState is not None:
             log(
                 "Checkpoint has non-ZeRO-2 optimizer state; "
                 "starting ZeRO-2 Adam moments fresh"
             )
         else:
             log("Checkpoint has no optimizer state; starting Adam fresh")
+    elif isZero3:
+        if zero3State is not None:
+            optimizer.loadStateDict(zero3State)
+            log(
+                "Loaded ZeRO-3 optimizer state: "
+                f"step {int(zero3State.get('step', 0)):,}, "
+                f"saved world size {zero3State.get('worldSize', '?')}, "
+                f"local shard {optimizer.shardNumel:,}"
+            )
+        elif zero1State is not None or zero2State is not None or optimizerState is not None:
+            log(
+                "Checkpoint has non-ZeRO-3 optimizer state; "
+                "starting ZeRO-3 Adam moments fresh"
+            )
+        else:
+            log("Checkpoint has no optimizer state; starting Adam fresh")
     else:
         if optimizerState is not None:
             optimizer.load_state_dict(optimizerState)
-        elif zero1State is not None or zero2State is not None:
+        elif zero1State is not None or zero2State is not None or zero3State is not None:
             log(
                 "Checkpoint has ZeRO optimizer state; "
                 "starting DDP Adam moments fresh"
@@ -292,7 +333,26 @@ def trainModel(config):
 
     zero1Engine = None
     zero2Engine = None
-    if config.get("zero1", False):
+    zero3Engine = None
+    if config.get("zero3", False):
+        zero3Engine = Zero3Engine(
+            model,
+            lr=config["lr"],
+            betas=(config["beta1"], config["beta2"]),
+            eps=config["eps"],
+            weightDecay=config["weightDecay"],
+            distributed=distributed,
+            accumulationSteps=config["gradAccumSteps"],
+        )
+        optimizer = zero3Engine
+        log(
+            "ZeRO-3 enabled: parameters, gradients, and optimizer state "
+            f"sharded across {zero3Engine.worldSize} rank(s), "
+            f"{zero3Engine.shardNumel:,} parameter shard elements per rank "
+            f"({len(zero3Engine.shardedInfos):,} sharded tensors, "
+            f"{zero3Engine.replicatedNumel:,} replicated elements)"
+        )
+    elif config.get("zero1", False):
         zero1Engine = Zero1Engine(
             model,
             lr=config["lr"],
@@ -429,6 +489,8 @@ def trainModel(config):
                 zero1Engine.zeroGrad()
             elif zero2Engine is not None:
                 zero2Engine.zeroGrad()
+            elif zero3Engine is not None:
+                zero3Engine.zeroGrad()
             else:
                 optimizer.zero_grad(set_to_none=True)
             accumulatedLoss = 0.0
@@ -447,6 +509,8 @@ def trainModel(config):
 
                 if zero2Engine is not None:
                     zero2Engine.beginMicroStep(microStep)
+                elif zero3Engine is not None:
+                    zero3Engine.beginMicroStep(microStep)
 
                 syncContext = (
                     model.no_sync()
@@ -454,6 +518,7 @@ def trainModel(config):
                         distributed
                         and zero1Engine is None
                         and zero2Engine is None
+                        and zero3Engine is None
                         and microStep < config["gradAccumSteps"] - 1
                     )
                     else nullcontext()
@@ -471,6 +536,13 @@ def trainModel(config):
                 zero2Engine.reduceScatterGradients()
                 gradientNorm = zero2Engine.clipGradNorm(config["gradClip"])
                 zero2Engine.step()
+            elif zero3Engine is not None:
+                # Weight gradients were already reduce-scattered inside the
+                # sharded autograd functions; this averages them and reduces
+                # the small replicated bias / LayerNorm gradients.
+                zero3Engine.reduceGradients()
+                gradientNorm = zero3Engine.clipGradNorm(config["gradClip"])
+                zero3Engine.step()
             else:
                 gradientNorm = clip_grad_norm_(
                     model.parameters(),
@@ -508,13 +580,24 @@ def trainModel(config):
 
             if globalStep % config["valEvery"] == 0:
                 barrier()
-                if mainProcess:
+                if zero3Engine is not None:
+                    # Sharded weights: every rank must join the forward pass.
                     validationLoss, validationPerplexity = runValidation(
                         unwrapModel(model),
                         valDataloader,
                         device,
                         config.get("maxValBatches"),
                     )
+                else:
+                    validationLoss = validationPerplexity = None
+                    if mainProcess:
+                        validationLoss, validationPerplexity = runValidation(
+                            unwrapModel(model),
+                            valDataloader,
+                            device,
+                            config.get("maxValBatches"),
+                        )
+                if mainProcess and validationLoss is not None:
                     bestValidationLoss = min(bestValidationLoss, validationLoss)
                     finalValidationLoss = validationLoss
                     finalValidationPerplexity = validationPerplexity
@@ -537,7 +620,17 @@ def trainModel(config):
                 globalStep % config["sampleEvery"] == 0
             ):
                 barrier()
-                if mainProcess:
+                if zero3Engine is not None:
+                    sampleText = generateSample(
+                        unwrapModel(model),
+                        tokenizer,
+                        device,
+                        config["samplePrompt"],
+                        config,
+                    )
+                    if mainProcess:
+                        log(f"sample: {sampleText}")
+                elif mainProcess:
                     sampleText = generateSample(
                         unwrapModel(model),
                         tokenizer,
@@ -564,6 +657,16 @@ def trainModel(config):
                     if zero2Engine is not None
                     else None
                 )
+                zero3State = (
+                    zero3Engine.consolidatedStateDict()
+                    if zero3Engine is not None
+                    else None
+                )
+                zero3ModelState = (
+                    zero3Engine.consolidatedModelStateDict()
+                    if zero3Engine is not None
+                    else None
+                )
                 if mainProcess:
                     saveCheckpoint(
                         model,
@@ -573,6 +676,8 @@ def trainModel(config):
                         globalStep,
                         zero1State=zero1State,
                         zero2State=zero2State,
+                        zero3State=zero3State,
+                        modelStateDict=zero3ModelState,
                     )
                     pruneCheckpoints(config)
                 lastSavedStep = globalStep
@@ -589,13 +694,23 @@ def trainModel(config):
         if not config.get("benchmark", False):
             if lastValidatedStep != globalStep:
                 barrier()
-                if mainProcess:
+                if zero3Engine is not None:
                     validationLoss, validationPerplexity = runValidation(
                         unwrapModel(model),
                         valDataloader,
                         device,
                         config.get("maxValBatches"),
                     )
+                else:
+                    validationLoss = validationPerplexity = None
+                    if mainProcess:
+                        validationLoss, validationPerplexity = runValidation(
+                            unwrapModel(model),
+                            valDataloader,
+                            device,
+                            config.get("maxValBatches"),
+                        )
+                if mainProcess and validationLoss is not None:
                     bestValidationLoss = min(bestValidationLoss, validationLoss)
                     finalValidationLoss = validationLoss
                     finalValidationPerplexity = validationPerplexity
@@ -618,7 +733,17 @@ def trainModel(config):
                 lastSampledStep != globalStep
             ):
                 barrier()
-                if mainProcess:
+                if zero3Engine is not None:
+                    sampleText = generateSample(
+                        unwrapModel(model),
+                        tokenizer,
+                        device,
+                        config["samplePrompt"],
+                        config,
+                    )
+                    if mainProcess:
+                        log(f"sample: {sampleText}")
+                elif mainProcess:
                     sampleText = generateSample(
                         unwrapModel(model),
                         tokenizer,
@@ -645,6 +770,16 @@ def trainModel(config):
                     if zero2Engine is not None
                     else None
                 )
+                zero3State = (
+                    zero3Engine.consolidatedStateDict()
+                    if zero3Engine is not None
+                    else None
+                )
+                zero3ModelState = (
+                    zero3Engine.consolidatedModelStateDict()
+                    if zero3Engine is not None
+                    else None
+                )
                 if mainProcess:
                     saveCheckpoint(
                         model,
@@ -654,6 +789,8 @@ def trainModel(config):
                         globalStep,
                         zero1State=zero1State,
                         zero2State=zero2State,
+                        zero3State=zero3State,
+                        modelStateDict=zero3ModelState,
                     )
                     pruneCheckpoints(config)
                 lastSavedStep = globalStep
@@ -741,14 +878,44 @@ def trainModel(config):
             "checkpointing": config.get("useActivationCheckpointing", False),
             "zero1": zero1Engine is not None,
             "zero2": zero2Engine is not None,
+            "zero3": zero3Engine is not None,
             "optimizerShardNumel": (
-                zero1Engine.shardNumel
-                if zero1Engine is not None
+                zero3Engine.shardNumel
+                if zero3Engine is not None
                 else (
-                    zero2Engine.shardNumel
-                    if zero2Engine is not None
-                    else None
+                    zero1Engine.shardNumel
+                    if zero1Engine is not None
+                    else (
+                        zero2Engine.shardNumel
+                        if zero2Engine is not None
+                        else None
+                    )
                 )
+            ),
+            "zero3ShardedFullNumel": (
+                zero3Engine.shardedFullNumel
+                if zero3Engine is not None
+                else None
+            ),
+            "zero3ReplicatedNumel": (
+                zero3Engine.replicatedNumel
+                if zero3Engine is not None
+                else None
+            ),
+            "zero3PaddingNumel": (
+                zero3Engine.paddingNumel
+                if zero3Engine is not None
+                else None
+            ),
+            "zero3ShardedTensorCount": (
+                len(zero3Engine.shardedInfos)
+                if zero3Engine is not None
+                else None
+            ),
+            "zero3ReplicatedTensorCount": (
+                len(zero3Engine.replicatedInfos)
+                if zero3Engine is not None
+                else None
             ),
             "zero2BucketBytes": (
                 config.get("zero2BucketBytes")
@@ -793,6 +960,7 @@ def parseArgs():
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--zero1", action="store_true")
     parser.add_argument("--zero2", action="store_true")
+    parser.add_argument("--zero3", action="store_true")
     parser.add_argument("--zero2-bucket-bytes", type=int, default=None)
     parser.add_argument("--device", default=None)
     parser.add_argument("--data-dir", default=None)
@@ -839,6 +1007,7 @@ def parseArgs():
     config["benchmark"] = args.benchmark
     config["zero1"] = args.zero1
     config["zero2"] = args.zero2
+    config["zero3"] = args.zero3
     if args.zero2_bucket_bytes is not None:
         config["zero2BucketBytes"] = args.zero2_bucket_bytes
     config["sampleDuringTraining"] = not args.no_sample
