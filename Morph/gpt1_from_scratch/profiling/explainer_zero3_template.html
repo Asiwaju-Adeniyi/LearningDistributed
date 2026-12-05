@@ -314,7 +314,7 @@
       <span class="chip purple">74 sharded tensors · 122 replicated</span>
     </div>
     <div class="stats">{{STAT_CARDS}}</div>
-    <div class="hero-meta">Generated {{GENERATED}} · full TinyStories epoch · 20-step four-way benchmark · 2× and 8× B200 NCCL checks</div>
+    <div class="hero-meta">Generated {{GENERATED}} · full TinyStories epoch · 20-step four-way benchmark · 2× B200 NCCL parity and re-shard checks</div>
   </div>
 </header>
 
@@ -449,39 +449,42 @@
     <div class="card">
       <h3 style="margin-top:0">Tied embedding</h3>
       <p style="font-size:14px;color:var(--muted)">
-        Lookup and projection share one weight, so the tensor is gathered three
-        times and its gradient is reduce-scattered twice. Both contributions
-        accumulate into the same shard before Adam.
+        Lookup and projection share one weight, so the tensor is gathered twice
+        in forward and its gradient is reduce-scattered twice. The projection
+        keeps its full weight for backward instead of gathering a third time.
+        Both contributions accumulate into the same shard before Adam.
       </p>
-      <p style="font-size:13px;color:var(--soft);margin-bottom:0">The one place the schedule is not two gathers.</p>
+      <p style="font-size:13px;color:var(--soft);margin-bottom:0">The one place the schedule is not two gathers and one scatter.</p>
     </div>
   </div>
 
   <div class="callout">
     <b>{{GATHER_COUNT}} gathers and {{RS_COUNT}} reduce-scatters per optimizer step.</b>
     ZeRO-2 issues 13 reduce-scatters and 13 all-gathers, but each is a 32 MiB
-    bucket. ZeRO-3 issues one pair per tensor — 223 collectives, mostly a few
-    MiB each. That granularity is the price of sharding the weights, and it is
-    why the benchmark measures latency, not just bytes.
+    bucket. ZeRO-3 issues one pair per tensor — 222 tensor collectives, mostly
+    a few MiB each — plus one packed all-reduce for the replicated gradients
+    and one all-reduce for the gradient norm. That granularity is the price of
+    sharding the weights, and it is why the benchmark measures latency, not
+    just bytes.
   </div>
 </section>
 
 <section id="communication">
   <div class="kicker">Communication</div>
-  <h2>Three point five passes over the model, not two</h2>
+  <h2>Three point three passes over the model, not two</h2>
   <p class="sub">
     DDP and ZeRO-1/2 move 2Ψ bytes per rank per step: one all-reduce, or a
-    reduce-scatter plus an all-gather. ZeRO-3 moves 3Ψ in the simple accounting
-    — gather forward, gather backward, scatter gradient — plus the tied
-    embedding's extra gather and reduce-scatter. The measured schedule is
-    {{COMM_RATIO}}× the ZeRO-2 volume.
+    reduce-scatter plus an all-gather. The simple ZeRO-3 accounting is 3Ψ —
+    gather forward, gather backward, scatter gradient. The tied embedding adds
+    a second reduce-scatter but not a third gather, so the measured schedule is
+    3.26Ψ, {{COMM_RATIO}}× the ZeRO-2 volume.
   </p>
   <div class="table-wrap">{{COMM_TABLE}}</div>
   <p class="chart-caption">
     Per rank per optimizer step, FP32, excluding the negligible position
     embedding. ZeRO-3's {{COMM_Z3_MB}} MB is {{COMM_Z3_MB_MINUS_Z2}} MB more than
     ZeRO-2's {{COMM_Z2_MB}} MB. At 8×B200 the extra traffic is small in absolute
-    time; the larger risk is collective latency from 223 launches.
+    time; the larger risk is collective latency from 222 tensor collectives.
   </p>
 </section>
 
@@ -516,7 +519,7 @@
 
 <section id="benchmark">
   <div class="kicker">Throughput</div>
-  <h2>What 223 collectives cost on eight B200s</h2>
+  <h2>What 222 tensor collectives cost on eight B200s</h2>
   <p class="sub">
     The gate was 1.15× ZeRO-2's steady step time. The benchmark runs all four
     engines for 20 steps with identical data, batch size, and learning rate.
@@ -554,6 +557,27 @@
   </p>
   <div class="table-wrap">{{COMPARISON_TABLE}}</div>
   <ul class="findings">{{FINDINGS}}</ul>
+</section>
+
+<section id="scaling">
+  <div class="kicker">Projection</div>
+  <h2>Where the 2Ψ shard starts to matter</h2>
+  <p class="sub">
+    Static FP32 training state per GPU at eight ranks: 16Ψ for DDP, 9Ψ for
+    ZeRO-1, 5.5Ψ for ZeRO-2, and about 2Ψ for ZeRO-3. The table uses the
+    measured 116M row and the same formulas for larger decoders; activations
+    and transient gather buffers are excluded.
+  </p>
+  <div class="table-wrap">{{SCALING_TABLE}}</div>
+  <p class="chart-caption">
+    GB per GPU, weights + gradients + Adam moments only. The 116M row matches
+    the measured static totals (234 MB for ZeRO-3). At larger sizes the
+    comparison stops being about throughput: DDP's 16Ψ exceeds an 80 GB B200
+    between 1.3B and 7B parameters, ZeRO-2's 5.5Ψ near 13B, while ZeRO-3's 2Ψ
+    keeps a 30B model's static state at 60 GB. Activations, sequence length,
+    and the transient full-weight gather determine whether a real training run
+    fits, not this table alone.
+  </p>
 </section>
 
 <section id="checkpoints">
@@ -601,7 +625,7 @@ modal run modal_train.py --mode zero3full
 
 # ZeRO-3 training directly
 torchrun --standalone --nproc-per-node=8 train.py \
-  --preset gpt1 --zero3</span>
+  --preset paper --zero3</span>
     </div>
     <div>
       <h3 style="margin-top:0">What is shared and what is not</h3>

@@ -12,15 +12,18 @@ weight gradient, reduce-scatters it into the owned shard, and lets Adam update
 the shard. No end-of-step parameter all-gather is needed: the next forward
 gathers on demand.
 
-The engine therefore exchanges 3 * Psi per step (forward all-gather, backward
-all-gather, gradient reduce-scatter), versus 2 * Psi for DDP / ZeRO-2. The
-saving is memory: static per-GPU state falls from Psi + 3 * Psi / N to
-4 * Psi / N. Small 1-D parameters (biases and LayerNorm) stay replicated;
-sharding them would add collectives for almost no memory.
+The engine therefore exchanges about 3 * Psi per step (forward all-gather,
+backward all-gather, gradient reduce-scatter), versus 2 * Psi for DDP /
+ZeRO-2. The tied token embedding adds a second reduce-scatter, and its
+projection reuses the forward-gathered weight in backward, so the measured
+schedule is 3.26 * Psi. The saving is memory: static per-GPU state falls from
+Psi + 3 * Psi / N to 4 * Psi / N. Small 1-D parameters (biases and LayerNorm)
+stay replicated; their many tiny gradients are packed into one all-reduce.
 
 The tied token embedding is fully sharded. Its lookup and its output-projection
-use both gather the same shard, so both gradient contributions reduce-scatter
-into the same owned slice.
+use both gather the same shard, and both gradient contributions reduce-scatter
+into the same owned slice. The projection keeps its full weight alive for its
+backward pass, which removes one gather from the step.
 """
 
 from dataclasses import dataclass
@@ -76,24 +79,39 @@ def _reduceScatterFlat(
     if worldSize == 1:
         return fullGrad[:shardNumel]
 
-    padded = torch.zeros(
-        shardNumel * worldSize,
-        dtype=fullGrad.dtype,
-        device=fullGrad.device,
-    )
-    padded[:fullNumel].copy_(fullGrad.reshape(-1)[:fullNumel])
-
+    padded = None
+    flat = fullGrad.reshape(-1)
+    expectedNumel = shardNumel * worldSize
     if native:
         output = torch.empty(
             shardNumel,
             dtype=fullGrad.dtype,
             device=fullGrad.device,
         )
+        if flat.numel() == expectedNumel:
+            # No per-parameter padding (the common N=8 case): reduce-scatter
+            # straight from the contiguous full gradient instead of copying it
+            # into a second padded buffer.
+            dist.reduce_scatter_tensor(output, flat, op=dist.ReduceOp.SUM)
+            return output
+        padded = torch.zeros(
+            expectedNumel,
+            dtype=fullGrad.dtype,
+            device=fullGrad.device,
+        )
+        padded[:fullNumel].copy_(flat[:fullNumel])
         dist.reduce_scatter_tensor(output, padded, op=dist.ReduceOp.SUM)
         return output
 
     # Gloo fallback: all-reduce the whole gradient, then keep the local chunk.
     # Correct, but more communication than a real reduce-scatter.
+    if padded is None:
+        padded = torch.zeros(
+            expectedNumel,
+            dtype=fullGrad.dtype,
+            device=fullGrad.device,
+        )
+        padded[:fullNumel].copy_(flat[:fullNumel])
     dist.all_reduce(padded, op=dist.ReduceOp.SUM)
     start = rank * shardNumel
     return padded[start:start + shardNumel].clone()
@@ -102,13 +120,23 @@ def _reduceScatterFlat(
 class ShardedLinearFn(torch.autograd.Function):
     """Linear with a sharded weight and an all-gather/reduce-scatter pair.
 
-    Only the input and the weight shard are saved for backward. The full weight
-    is materialized inside forward, and again inside backward, but is never
-    retained by the autograd graph.
+    The full weight is materialized inside forward, used for the matmul, and
+    freed; backward re-gathers it for gradX. The tied output projection opts
+    into saveFullWeight, which keeps the forward-gathered tensor alive for
+    backward and removes one gather at the cost of one transient full weight.
     """
 
     @staticmethod
-    def forward(ctx, x, weightShard, bias, outFeatures, inFeatures, fullNumel):
+    def forward(
+        ctx,
+        x,
+        weightShard,
+        bias,
+        outFeatures,
+        inFeatures,
+        fullNumel,
+        saveFullWeight=False,
+    ):
         weight = _allGatherFlat(weightShard, fullNumel).view(
             outFeatures,
             inFeatures,
@@ -121,6 +149,7 @@ class ShardedLinearFn(torch.autograd.Function):
             else torch.empty(0, dtype=x.dtype, device=x.device)
         )
         ctx.save_for_backward(x, weightShard, biasPlaceholder)
+        ctx.fullWeight = weight if saveFullWeight else None
         ctx.hasBias = bias is not None
         ctx.outFeatures = outFeatures
         ctx.inFeatures = inFeatures
@@ -130,10 +159,12 @@ class ShardedLinearFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx, gradOutput):
         x, weightShard, _ = ctx.saved_tensors
-        weight = _allGatherFlat(weightShard, ctx.fullNumel).view(
-            ctx.outFeatures,
-            ctx.inFeatures,
-        )
+        weight = ctx.fullWeight
+        if weight is None:
+            weight = _allGatherFlat(weightShard, ctx.fullNumel).view(
+                ctx.outFeatures,
+                ctx.inFeatures,
+            )
 
         gradX = gradOutput.matmul(weight)
         gradWeightFull = gradOutput.reshape(
@@ -150,7 +181,7 @@ class ShardedLinearFn(torch.autograd.Function):
             if ctx.hasBias
             else None
         )
-        return gradX, gradWeightShard, gradBias, None, None, None
+        return gradX, gradWeightShard, gradBias, None, None, None, None
 
 
 class ShardedEmbeddingFn(torch.autograd.Function):
@@ -242,6 +273,7 @@ class ShardedTokenEmbedding(ShardedEmbedding):
             self.numEmbeddings,
             self.embeddingDim,
             self.fullWeightNumel,
+            True,
         )
 
 
@@ -358,7 +390,15 @@ class Zero3Engine:
             )
 
         self.shardedFullNumel = sum(info.fullNumel for info in self.shardedInfos)
-        self.replicatedNumel = sum(info.numel for info in self.replicatedInfos)
+        self.replicatedGradOffsets = []
+        replicatedOffset = 0
+        for info in self.replicatedInfos:
+            self.replicatedGradOffsets.append(
+                (info, replicatedOffset, replicatedOffset + info.numel)
+            )
+            replicatedOffset += info.numel
+        self.replicatedNumel = replicatedOffset
+        self._replicatedGradBuffer = None
         self.shardNumel = sum(info.chunkSize for info in self.shardedInfos)
         self.expectedShardNumel = sum(
             (info.fullNumel + self.worldSize - 1) // self.worldSize
@@ -534,12 +574,27 @@ class Zero3Engine:
             if self.worldSize > 1:
                 info.parameter.grad.div_(self.worldSize)
 
-        for info in self.replicatedInfos:
-            if info.parameter.grad is None:
-                info.parameter.grad = torch.zeros_like(info.parameter)
+        if self.replicatedInfos:
+            # Pack the many tiny bias / LayerNorm gradients into one buffer so
+            # they need a single all-reduce instead of one per tensor. The
+            # gradients are then exposed as views into the packed buffer, which
+            # saves a second round of per-tensor copies.
+            if self._replicatedGradBuffer is None:
+                self._replicatedGradBuffer = torch.empty(
+                    self.replicatedNumel,
+                    dtype=self.dtype,
+                    device=self.device,
+                )
+            packed = self._replicatedGradBuffer
+            for info, start, end in self.replicatedGradOffsets:
+                if info.parameter.grad is None:
+                    info.parameter.grad = torch.zeros_like(info.parameter)
+                packed[start:end].copy_(info.parameter.grad.reshape(-1))
             if self.worldSize > 1:
-                dist.all_reduce(info.parameter.grad, op=dist.ReduceOp.SUM)
-                info.parameter.grad.div_(self.worldSize)
+                dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+                packed.div_(self.worldSize)
+            for info, start, end in self.replicatedGradOffsets:
+                info.parameter.grad = packed[start:end].view_as(info.parameter)
 
         self._gradientsReduced = True
 
@@ -550,27 +605,22 @@ class Zero3Engine:
                 "call reduceGradients() first"
             )
 
+    def _squaredNorm(self, tensors):
+        if not tensors:
+            return torch.zeros((), dtype=self.dtype, device=self.device)
+        return torch.stack(torch._foreach_norm(tensors, 2.0)).pow(2).sum()
+
     def clipGradNorm(self, maxNorm):
         """Clip by the global norm over sharded and replicated gradients."""
         self._requireReducedGradients()
-        localSquaredNorm = torch.zeros(
-            (),
-            dtype=self.dtype,
-            device=self.device,
-        )
-        for info in self.shardedInfos:
-            localSquaredNorm = localSquaredNorm + info.parameter.grad.pow(2).sum()
+        shardedGrads = [info.parameter.grad for info in self.shardedInfos]
+        replicatedGrads = [
+            info.parameter.grad for info in self.replicatedInfos
+        ]
+        localSquaredNorm = self._squaredNorm(shardedGrads)
         # Replicated gradients are identical on every rank. Count them once
         # in the global norm instead of once per rank.
-        replicatedSquaredNorm = torch.zeros(
-            (),
-            dtype=self.dtype,
-            device=self.device,
-        )
-        for info in self.replicatedInfos:
-            replicatedSquaredNorm = (
-                replicatedSquaredNorm + info.parameter.grad.pow(2).sum()
-            )
+        replicatedSquaredNorm = self._squaredNorm(replicatedGrads)
 
         if self.worldSize > 1:
             dist.all_reduce(localSquaredNorm, op=dist.ReduceOp.SUM)
@@ -580,10 +630,7 @@ class Zero3Engine:
             return totalNorm
 
         clipCoefficient = torch.clamp(maxNorm / (totalNorm + 1e-6), max=1.0)
-        for info in self.shardedInfos:
-            info.parameter.grad.mul_(clipCoefficient)
-        for info in self.replicatedInfos:
-            info.parameter.grad.mul_(clipCoefficient)
+        torch._foreach_mul_(shardedGrads + replicatedGrads, clipCoefficient)
         return totalNorm
 
     @torch.no_grad()
@@ -603,29 +650,34 @@ class Zero3Engine:
         sqrtBiasCorrection2 = math.sqrt(biasCorrection2)
 
         infos = self.shardedInfos + self.replicatedInfos
-        for info in infos:
-            parameter = info.parameter
-            gradient = parameter.grad
-            expAvg = self.expAvg[info.name]
-            expAvgSq = self.expAvgSq[info.name]
+        parameters = [info.parameter for info in infos]
+        gradients = [parameter.grad for parameter in parameters]
+        expAvgs = [self.expAvg[info.name] for info in infos]
+        expAvgSqs = [self.expAvgSq[info.name] for info in infos]
 
-            if weightDecay != 0.0:
-                # torch.optim.Adam uses L2 regularization, not decoupled decay.
-                gradient.add_(parameter, alpha=weightDecay)
+        if weightDecay != 0.0:
+            # torch.optim.Adam uses L2 regularization, not decoupled decay.
+            torch._foreach_add_(gradients, parameters, alpha=weightDecay)
 
-            expAvg.mul_(beta1).add_(gradient, alpha=1.0 - beta1)
-            expAvgSq.mul_(beta2).addcmul_(
-                gradient,
-                gradient,
-                value=1.0 - beta2,
-            )
+        torch._foreach_mul_(expAvgs, beta1)
+        torch._foreach_add_(expAvgs, gradients, alpha=1.0 - beta1)
+        torch._foreach_mul_(expAvgSqs, beta2)
+        torch._foreach_addcmul_(
+            expAvgSqs,
+            gradients,
+            gradients,
+            value=1.0 - beta2,
+        )
 
-            denominator = (expAvgSq.sqrt() / sqrtBiasCorrection2).add_(eps)
-            parameter.addcdiv_(
-                expAvg,
-                denominator,
-                value=-stepSize,
-            )
+        denominators = torch._foreach_sqrt(expAvgSqs)
+        torch._foreach_div_(denominators, sqrtBiasCorrection2)
+        torch._foreach_add_(denominators, eps)
+        torch._foreach_addcdiv_(
+            parameters,
+            expAvgs,
+            denominators,
+            value=-stepSize,
+        )
 
     def setLearningRate(self, learningRate: float):
         self.param_groups[0]["lr"] = learningRate

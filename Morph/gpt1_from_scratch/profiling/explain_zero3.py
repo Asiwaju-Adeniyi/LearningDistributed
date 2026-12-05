@@ -175,7 +175,9 @@ def communicationMb(zero3Summary, shapes):
     totalElements = 0
     for _, numel, kind in shapes:
         if kind == "embedding":
-            totalElements += 5 * numel  # lookup + projection + backward, 2 scatters
+            # lookup gather + projection gather + two reduce-scatters. The
+            # projection backward reuses the full weight gathered in forward.
+            totalElements += 4 * numel
         elif kind == "position":
             totalElements += 2 * numel
         else:
@@ -616,7 +618,7 @@ def buildCommTable(commMb):
             "ZeRO-3",
             f"{commMb:,.0f}",
             f"{commMb/ddpMb:.2f}×",
-            "148 all-gather + 75 reduce-scatter",
+            "147 all-gather + 75 reduce-scatter",
             "transient full-weight gather",
         ),
     ]
@@ -653,7 +655,12 @@ def buildParityTable(
 ):
     def checkResult(name):
         check = parity.get("checks", {}).get(name, {})
-        return check.get("result") or {}
+        if "result" in check:
+            return check["result"] or {}
+        run = parity.get("runs", {}).get(name, {})
+        if "result" in run:
+            return run["result"] or {}
+        return check
 
     rows = []
     for label, payload in localRuns:
@@ -739,7 +746,13 @@ def buildParityTable(
 
 def buildReshardTable(parity, localTwoToThree):
     def check(name):
-        return parity.get("checks", {}).get(name, {}).get("result") or {}
+        entry = parity.get("checks", {}).get(name, {})
+        if "result" in entry:
+            return entry["result"] or {}
+        run = parity.get("runs", {}).get(name, {})
+        if "result" in run:
+            return run["result"] or {}
+        return entry
 
     entries = [
         ("2 → 1", check("twoToOneshardCheck")),
@@ -812,7 +825,10 @@ def buildFindings(
     benchmarkLoss = benchmark["comparison"]["loss"]["zero3VsDdp"][
         "maxAbsoluteDifference"
     ]
-    nccl = parity.get("checks", {}).get("twoRankParity", {}).get("result") or {}
+    ncclCheck = parity.get("checks", {}).get("twoRankParity", {})
+    nccl = ncclCheck.get("result") or (
+        parity.get("runs", {}).get("twoRankParity", {}).get("result") or {}
+    )
     commRatio = commMb / (PARAMETER_COUNT * 8 / 1e6)
 
     return "".join(
@@ -822,21 +838,28 @@ def buildFindings(
             f"buffer. Per-GPU static state falls from {memory['zero2']['total']:,.0f} MB "
             f"in ZeRO-2 to {memory['zero3']['total']:,.0f} MB, a saving of "
             f"{memory['zero2']['total'] - memory['zero3']['total']:,.0f} MB per GPU "
-            f"({(memory['zero2']['total'] / memory['zero3']['total'] - 1):.1%} less). "
+            f"({1 - memory['zero3']['total'] / memory['zero2']['total']:.1%} less). "
             f"Measured peak allocated falls {allocSavingVsZero2:.2f} GB vs ZeRO-2 and "
             f"{allocSaving:.2f} GB vs DDP; activations now dominate the footprint.",
             f"Communication rises to {commMb/1000:.2f} GB per rank per step, "
             f"{commRatio:.2f}× the 2Ψ volume of DDP/ZeRO-1/ZeRO-2. The tied token "
-            f"embedding is the reason it is not a clean 3Ψ: lookup, projection, and "
-            f"the projection backward each gather the full 30.72M-parameter tensor, "
-            f"and both gradient contributions reduce-scatter. That is 148 gathers "
-            f"and 75 reduce-scatters per step, versus 26 bucket collectives in ZeRO-2.",
-            f"The naive per-tensor schedule still passes the 1.15× gate: steady step "
-            f"time is {stepRatio:.3f}× ZeRO-2 and throughput is "
-            f"{-steadyCostVsZero2:.1%} lower, with the ZeRO-3 run at "
+            f"embedding is why it is 3.26Ψ rather than a clean 3Ψ: lookup and "
+            f"projection each gather the full 30.72M-parameter tensor, and both "
+            f"gradient contributions reduce-scatter. The projection keeps its "
+            f"gathered weight for backward instead of gathering a third time, "
+            f"which is why the schedule is 147 gathers and 75 reduce-scatters "
+            f"per step rather than 148 and 75. Add one packed all-reduce for the "
+            f"122 replicated bias/LayerNorm gradients and one norm all-reduce, "
+            f"versus 26 bucket collectives in ZeRO-2.",
+            f"The per-tensor schedule, with packed replicated gradients and fused "
+            f"optimizer updates, is {benchmark['comparison']['zero3StepTimeRatioVsZero2']:.3f}× "
+            f"ZeRO-2 on the 20-step benchmark and passes the 1.15× gate. Over the "
+            f"full epoch it settles at {stepRatio:.3f}× ZeRO-2 with throughput "
+            f"{-steadyCostVsZero2:.1%} lower, holding "
             f"{zero3Summary['steadyTokensPerSecond']:,.0f} tok/s. No prefetch or "
-            f"double-buffering was needed at 116M parameters. At larger models the "
-            f"latency-to-bandwidth ratio would change, which is exactly where a "
+            f"double-buffering was needed at 116M parameters; the telemetry that "
+            f"would justify it belongs at larger models, where the "
+            f"latency-to-bandwidth ratio changes. That is exactly where a "
             f"production FSDP prefetcher earns its keep.",
             f"Short-horizon numerics are float32-identical for practical purposes: "
             f"the one-backward gradient probe matches DDP to "
@@ -861,6 +884,48 @@ def buildFindings(
             f"only and restarts Adam, so a ZeRO-3 checkpoint can seed any engine and "
             f"vice versa.",
         ]
+    )
+
+
+def buildScalingTable(memory):
+    """Project static FP32 training state for larger decoder models."""
+    models = [
+        ("GPT-1 (this study)", 116_169_216),
+        ("350M", 350_000_000),
+        ("1.3B", 1_300_000_000),
+        ("7B", 7_000_000_000),
+        ("13B", 13_000_000_000),
+        ("30B", 30_000_000_000),
+    ]
+    rows = []
+    for label, parameters in models:
+        if parameters == PARAMETER_COUNT:
+            ddp = memory["ddp"]["total"] / 1000
+            zero1 = memory["zero1"]["total"] / 1000
+            zero2 = memory["zero2"]["total"] / 1000
+            zero3 = memory["zero3"]["total"] / 1000
+        else:
+            ddp = parameters * 16 / 1e9
+            zero1 = parameters * 9 / 1e9
+            zero2 = parameters * 5.5 / 1e9
+            zero3 = parameters * 2.0167 / 1e9
+        shardMb = parameters / WORLD_SIZE * 4 / 1e6
+        rows.append(
+            "<tr>"
+            f"<td class='left'>{label}</td><td>{parameters/1e6:,.0f}M</td>"
+            f"<td>{ddp:,.2f}</td><td>{zero1:,.2f}</td>"
+            f"<td>{zero2:,.2f}</td>"
+            f"<td class='z3'>{zero3:,.2f}</td>"
+            f"<td>{shardMb:,.0f} MB</td></tr>"
+        )
+    return (
+        "<table class='sweep-table'><thead><tr>"
+        "<th class='left'>Model</th><th>Parameters</th>"
+        "<th>DDP</th><th>ZeRO-1</th><th>ZeRO-2</th><th>ZeRO-3</th>"
+        "<th>Z3 weight shard</th>"
+        "</tr></thead><tbody>"
+        + "".join(rows)
+        + "</tbody></table>"
     )
 
 
@@ -998,6 +1063,7 @@ def main():
         ),
         "{{RESHARD_TABLE}}": buildReshardTable(parity, localTwoToThree),
         "{{COMM_TABLE}}": buildCommTable(commMb),
+        "{{SCALING_TABLE}}": buildScalingTable(memory),
         "{{FINDINGS}}": buildFindings(
             ddpSummary,
             zero1Summary,
@@ -1039,7 +1105,7 @@ def main():
         "{{COMM_Z3_MB_MINUS_Z2}}": f"{commMb - PARAMETER_COUNT * 8 / 1e6:,.0f}",
         "{{COMM_Z2_MB}}": f"{PARAMETER_COUNT * 8 / 1e6:,.0f}",
         "{{COMM_RATIO}}": f"{commMb / (PARAMETER_COUNT * 8 / 1e6):.2f}",
-        "{{GATHER_COUNT}}": "148",
+        "{{GATHER_COUNT}}": "147",
         "{{RS_COUNT}}": "75",
         "{{STEP_RATIO_VS_Z2}}": f"{stepRatioVsZero2:.3f}",
         "{{STEP_RATIO_VS_Z1}}": f"{stepRatioVsZero1:.3f}",

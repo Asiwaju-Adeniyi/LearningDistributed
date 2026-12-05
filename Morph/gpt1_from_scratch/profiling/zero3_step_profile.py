@@ -1,33 +1,74 @@
 #!/usr/bin/env python3
-"""Profile one ZeRO-3 optimizer step on the full GPT-1 benchmark workload."""
+"""Measure ZeRO-3 collective time on the full GPT-1 benchmark workload.
+
+The engine calls ``zero3._allGatherFlat`` and ``zero3._reduceScatterFlat``
+directly. Wrapping those module-level functions with CUDA events measures the
+GPU time spent inside each collective without a full PyTorch profiler.
+"""
 
 import sys
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from torch.profiler import ProfilerActivity, profile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = SCRIPT_DIR.parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
+import zero3
 from config import getConfig
 from distributed import setupDistributed
 from model import buildGpt1
 from zero3 import Zero3Engine
 
 
-def runStep(model, engine, inputs, labels, accumulationSteps=1):
+RECORDS = {"gather": [], "scatter": []}
+
+
+def _timed(original, category):
+    def wrapper(*args, **kwargs):
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        output = original(*args, **kwargs)
+        end.record()
+        RECORDS[category].append((start, end, args[1] if category == "scatter" else args[1]))
+        return output
+
+    return wrapper
+
+
+def installInstrumentation():
+    zero3._allGatherFlat = _timed(zero3._allGatherFlat, "gather")
+    zero3._reduceScatterFlat = _timed(zero3._reduceScatterFlat, "scatter")
+
+
+def runStep(model, engine, inputs, labels):
     engine.zeroGrad()
-    for microStep in range(accumulationSteps):
-        engine.beginMicroStep(microStep)
-        _, loss = model(inputs, labels)
-        (loss / accumulationSteps).backward()
+    engine.beginMicroStep(0)
+    _, loss = model(inputs, labels)
+    loss.backward()
     engine.reduceGradients()
     engine.clipGradNorm(1.0)
     engine.step()
+
+
+def summarize(name, recordsByStep):
+    values = [value for step in recordsByStep for value in step]
+    if not values:
+        return f"{name}: none"
+    values.sort()
+    total = sum(values)
+    count = len(values)
+    p50 = values[count // 2]
+    p95 = values[min(count - 1, int(count * 0.95))]
+    return (
+        f"{name}: {count} calls, {total:.2f} ms total, "
+        f"{total/count*1000:.1f} us mean, {p50*1000:.1f} us p50, "
+        f"{p95*1000:.1f} us p95"
+    )
 
 
 def main():
@@ -45,6 +86,7 @@ def main():
         distributed=worldSize > 1,
         accumulationSteps=1,
     )
+    installInstrumentation()
 
     batchSize = 8
     seqLen = config["contextLen"]
@@ -60,51 +102,44 @@ def main():
         runStep(model, engine, inputs, labels)
     torch.cuda.synchronize()
 
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(10):
+    stepTimes = []
+    gatherByStep = []
+    scatterByStep = []
+    for _ in range(6):
+        RECORDS["gather"].clear()
+        RECORDS["scatter"].clear()
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
         runStep(model, engine, inputs, labels)
-    end.record()
-    torch.cuda.synchronize()
-    stepMs = start.elapsed_time(end) / 10
-
-    with profile(
-        activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
-        record_shapes=False,
-        profile_memory=False,
-    ) as prof:
-        for _ in range(3):
-            runStep(model, engine, inputs, labels)
+        end.record()
         torch.cuda.synchronize()
+        stepTimes.append(start.elapsed_time(end))
+        gatherByStep.append(
+            [startEvent.elapsed_time(endEvent) for startEvent, endEvent, _ in RECORDS["gather"]]
+        )
+        scatterByStep.append(
+            [startEvent.elapsed_time(endEvent) for startEvent, endEvent, _ in RECORDS["scatter"]]
+        )
 
-    events = prof.key_averages()
-    totals = {"nccl": 0.0, "gemm": 0.0, "elementwise": 0.0, "other": 0.0}
-    for event in events:
-        cudaTime = getattr(event, "self_device_time_total", 0.0)
-        key = event.key.lower()
-        if "nccl" in key or "all_gather" in key or "reduce_scatter" in key:
-            totals["nccl"] += cudaTime
-        elif "gemm" in key or "linear" in key or "matmul" in key or "aten::mm" in key:
-            totals["gemm"] += cudaTime
-        elif "elementwise" in key or "copy" in key or "cat" in key:
-            totals["elementwise"] += cudaTime
-        else:
-            totals["other"] += cudaTime
-
-    print(f"rank {rank}/{worldSize} | steady step {stepMs:.3f} ms", flush=True)
-    print(
-        "CUDA time over 3 profiled steps (ms): "
-        + ", ".join(f"{name} {value/1000:.2f}" for name, value in totals.items()),
-        flush=True,
-    )
-    print(
-        prof.key_averages().table(
-            sort_by="self_cuda_time_total",
-            row_limit=30,
-        ),
-        flush=True,
-    )
+    steady = stepTimes[1:]
+    if rank == 0:
+        print(
+            f"rank 0/{worldSize} | steps {', '.join(f'{value:.2f}' for value in stepTimes)} ms",
+            flush=True,
+        )
+        print(f"steady mean {sum(steady)/len(steady):.2f} ms", flush=True)
+        print(summarize("all-gather", gatherByStep), flush=True)
+        print(summarize("reduce-scatter", scatterByStep), flush=True)
+        gatherTotal = sum(sum(step) for step in gatherByStep) / len(gatherByStep)
+        scatterTotal = sum(sum(step) for step in scatterByStep) / len(scatterByStep)
+        print(
+            f"per-step collective time: gather {gatherTotal:.2f} ms, "
+            f"scatter {scatterTotal:.2f} ms, "
+            f"total {gatherTotal + scatterTotal:.2f} ms of "
+            f"{sum(steady)/len(steady):.2f} ms",
+            flush=True,
+        )
     dist.barrier()
     dist.destroy_process_group()
 
